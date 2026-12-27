@@ -1,0 +1,979 @@
+// uvir_ew.cpp — Independent C++17 numerical suite for PC-1986
+// ("Relevance of quantum-gravitational UV/IR mixing to stabilizing the electroweak scale")
+//
+// Deterministic single-threaded computation emitting JSON datasets into data/:
+//   1. data/slurm_add_ckn.json         : D=4+n ADD-CKN phase table, M_D^{cross}, M_D^{nat},
+//                                        Higgs-width self-consistent fixed points & stability.
+//   2. data/slurm_threshold_dos.json   : Hard-cutoff (mu_IR, Lambda) and Blinov-Draper
+//                                        depleted-DOS 1-loop Higgs mass-squared quadrature.
+//   3. data/slurm_classicalizer.json   : P(X) cubic profile, c_0, x_0, both BCs, a=zeta,
+//                                        a=zeta^alpha, a_p=p*Ein(zeta), f_p=(1+c_p*zeta)^p,
+//                                        and RK4 ODE for K(zeta,X) = X - f(zeta) X^2.
+//   4. data/slurm_wgc_bg.json          : WGC scalar/fermionic Barbieri-Giudice scan,
+//                                        constrained optimum, and magnetic scale trade-off.
+//
+// Compile: g++ -O2 -std=c++17 -Wall -Wextra -Werror -o uvir_ew uvir_ew.cpp
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr double PI = 3.141592653589793238462643383279502884;
+// Physical constants (PDG 2022/2024 values in GeV units)
+constexpr double M_PL_RED = 2.435363195461419e18;   // M_Pl / sqrt(8 pi) [GeV]
+constexpr double M_PL_FULL = 1.2208901286e19;       // G_N^{-1/2} [GeV]
+constexpr double V_EW = 246.219650794;              // (sqrt(2) G_F)^{-1/2} [GeV]
+constexpr double M_H_OBS = 125.25;                  // [GeV]
+constexpr double M_W = 80.377;                      // [GeV]
+constexpr double M_Z = 91.1876;                     // [GeV]
+constexpr double M_B_REF = 2.79;                   // m_b(m_H) [GeV] reference running mass
+constexpr double GAMMA_H_PDG = 4.07e-3;             // [GeV] (SM prediction for 125 GeV Higgs)
+constexpr double GAMMA_H_KP = 4.0e-3;               // [GeV] (2209.03305v2 Eq. (4))
+constexpr double G_F = 1.1663787e-5;                // [GeV^{-2}]
+constexpr double G_STAR_SM = 106.75;
+constexpr double HBAR_C_GEV_M = 1.973269804e-16;    // [GeV * m]
+
+// Zeta function values for integer s >= 2 (high-precision doubles)
+double zeta_int(int s) {
+    double sum = 0.0;
+    // Converges to machine precision rapidly for s >= 3; use Euler-Maclaurin for s=2
+    if (s == 2) return PI * PI / 6.0;
+    if (s == 4) return PI * PI * PI * PI / 90.0;
+    if (s == 6) return std::pow(PI, 6) / 945.0;
+    if (s == 8) return std::pow(PI, 8) / 9450.0;
+    if (s == 10) return std::pow(PI, 10) / 93555.0;
+    for (int k = 1; k <= 200000; ++k) {
+        double term = std::pow(static_cast<double>(k), -s);
+        sum += term;
+        if (term < 1e-18 * sum) break;
+    }
+    return sum;
+}
+
+double omega_sphere(int k) {
+    // Area of unit S^k embedded in R^{k+1}: 2 pi^{(k+1)/2} / Gamma((k+1)/2)
+    return 2.0 * std::pow(PI, 0.5 * (k + 1)) / std::tgamma(0.5 * (k + 1));
+}
+
+double rho_th_coeff(int d) {
+    // Bosonic thermal energy density per 1 dof: rho = kappa_E_th(d) * T^{d+1}
+    return omega_sphere(d - 1) / std::pow(2.0 * PI, d) * std::tgamma(d + 1.0) * zeta_int(d + 1);
+}
+
+double s_th_coeff(int d) {
+    // Bosonic thermal entropy density per 1 dof: s = kappa_S_th(d) * T^d
+    return (static_cast<double>(d + 1) / d) * rho_th_coeff(d);
+}
+
+double rho_zpe_coeff(int d) {
+    // Bosonic zero-point energy density with hard d-momentum cutoff Lambda
+    return 0.5 * omega_sphere(d - 1) / std::pow(2.0 * PI, d) / (d + 1.0);
+}
+
+// Gauss-Legendre rule on [-1, 1] of order N (computed via Newton on P_N)
+void gauss_legendre(int n, std::vector<double>& x, std::vector<double>& w) {
+    x.resize(n);
+    w.resize(n);
+    int m = (n + 1) / 2;
+    for (int i = 0; i < m; ++i) {
+        double z = std::cos(PI * (i + 0.75) / (n + 0.5));
+        double pp = 0.0;
+        for (int iter = 0; iter < 100; ++iter) {
+            double p1 = 1.0, p2 = 0.0;
+            for (int j = 1; j <= n; ++j) {
+                double p3 = p2;
+                p2 = p1;
+                p1 = ((2.0 * j - 1.0) * z * p2 - (j - 1.0) * p3) / j;
+            }
+            pp = n * (z * p1 - p2) / (z * z - 1.0);
+            double z1 = z;
+            z = z1 - p1 / pp;
+            if (std::abs(z - z1) < 1e-15) break;
+        }
+        x[i] = -z;
+        x[n - 1 - i] = z;
+        double wi = 2.0 / ((1.0 - z * z) * pp * pp);
+        w[i] = wi;
+        w[n - 1 - i] = wi;
+    }
+}
+
+template <typename F>
+double gl_integrate(F&& f, double a, double b, int panels, int order = 16) {
+    static std::vector<double> x, w;
+    if (static_cast<int>(x.size()) != order) gauss_legendre(order, x, w);
+    double h = (b - a) / panels;
+    double total = 0.0;
+    for (int p = 0; p < panels; ++p) {
+        double c = a + (p + 0.5) * h;
+        double half = 0.5 * h;
+        double sub = 0.0;
+        for (int i = 0; i < order; ++i) {
+            sub += w[i] * f(c + half * x[i]);
+        }
+        total += half * sub;
+    }
+    return total;
+}
+
+std::string json_num(double v) {
+    if (!std::isfinite(v)) return "null";
+    std::ostringstream oss;
+    oss << std::setprecision(17) << v;
+    return oss.str();
+}
+
+// ============================================================================
+// Module 1: D = 4 + n ADD-CKN phase diagram & Higgs-width fixed points
+// ============================================================================
+
+double ckn_lambda_bulk_regime1(int n, double M_D, double L_ir, double g_star, bool use_zpe) {
+    int d = 3 + n;
+    double om = omega_sphere(n + 2);
+    double kE = g_star * (use_zpe ? rho_zpe_coeff(d) : rho_th_coeff(d));
+    double cE = std::pow(0.5 * (n + 2) * om / kE, 1.0 / (n + 4));
+    return cE * M_D * std::pow(M_D * L_ir, -2.0 / (n + 4));
+}
+
+double ckn_lambda_bulk_regime2a(int n, double M_D, double L_ir, double g_star, bool use_zpe) {
+    int d = 3 + n;
+    double kE = g_star * (use_zpe ? rho_zpe_coeff(d) : rho_th_coeff(d));
+    double cE = std::pow(4.0 * PI / kE, 1.0 / (n + 4));
+    return cE * M_D * std::pow(M_D * L_ir, -2.0 / (n + 4));
+}
+
+double ckn_lambda_4d(double L_ir, double g_star, bool use_zpe) {
+    double kE = g_star * (use_zpe ? rho_zpe_coeff(3) : rho_th_coeff(3));
+    double cE = std::pow(4.0 * PI / kE, 0.25);
+    return cE * std::sqrt(M_PL_RED / L_ir);
+}
+
+double ckn_lambda_brane_regime1(int n, double M_D, double L_ir, double g_star, bool use_zpe) {
+    double om = omega_sphere(n + 2);
+    double kE = g_star * (use_zpe ? rho_zpe_coeff(3) : rho_th_coeff(3));
+    double cE = std::pow(0.5 * (n + 2) * om / kE, 0.25);
+    return cE * M_D * std::pow(M_D * L_ir, 0.25 * (n - 2));
+}
+
+double ckn_entropy_bulk_regime1(int n, double M_D, double L_ir, double g_star) {
+    int d = 3 + n;
+    double om = omega_sphere(n + 2);
+    double kS = g_star * s_th_coeff(d);
+    double cS = std::pow(2.0 * PI * om / kS, 1.0 / (n + 3));
+    return cS * M_D * std::pow(M_D * L_ir, -1.0 / (n + 3));
+}
+
+double ckn_entropy_brane_regime1(int n, double M_D, double L_ir, double g_star) {
+    double om = omega_sphere(n + 2);
+    double kS = g_star * s_th_coeff(3);
+    double cS = std::pow(2.0 * PI * om / kS, 1.0 / 3.0);
+    return cS * M_D * std::pow(M_D * L_ir, (n - 1.0) / 3.0);
+}
+
+double add_radius(int n, double M_D) {
+    // M_Pl_red^2 = M_D^{2+n} (2 pi R)^n
+    return (1.0 / (2.0 * PI * M_D)) * std::pow(M_PL_RED / M_D, 2.0 / n);
+}
+
+// SM-like Higgs total width (b-bar + WW + ZZ, leading tree-level partial widths)
+// Mode fixed_v=true holds v=V_EW fixed (varies lambda); fixed_v=false holds lambda=m_H_obs^2/(2 v^2) fixed (varies v).
+double higgs_width(double mH, bool fixed_v) {
+    // Clean exact tree-level formula with reference running mass m_b(m_H) = 2.79 GeV.
+    double yb2 = 2.0 * M_B_REF * M_B_REF / (V_EW * V_EW);
+    double g_bb = 0.0;
+    if (mH > 2.0 * M_B_REF) {
+        double beta = std::sqrt(1.0 - 4.0 * M_B_REF * M_B_REF / (mH * mH));
+        g_bb = (3.0 * yb2 / (16.0 * PI)) * mH * beta * beta * beta;
+    }
+    double g_ww = 0.0, g_zz = 0.0;
+    if (fixed_v) {
+        if (mH > 2.0 * M_W) {
+            double x = 4.0 * M_W * M_W / (mH * mH);
+            g_ww = (G_F * mH * mH * mH / (8.0 * std::sqrt(2.0) * PI)) * std::sqrt(1.0 - x) *
+                   (1.0 - x + 0.75 * x * x);
+        }
+        if (mH > 2.0 * M_Z) {
+            double x = 4.0 * M_Z * M_Z / (mH * mH);
+            g_zz = (G_F * mH * mH * mH / (16.0 * std::sqrt(2.0) * PI)) * std::sqrt(1.0 - x) *
+                   (1.0 - x + 0.75 * x * x);
+        }
+    } else {
+        // Fixed lambda_obs = m_H_obs^2 / (2 V_EW^2), v = mH / sqrt(2 lambda_obs)
+        // So m_W/mH = M_W/M_H_OBS, m_Z/mH = M_Z/M_H_OBS (both > 1/2, kinematically closed on-shell!).
+        // All widths scale linearly in mH: Gamma(mH) = GAMMA_H_PDG * (mH / M_H_OBS).
+        return GAMMA_H_PDG * (mH / M_H_OBS);
+    }
+    return g_bb + g_ww + g_zz;
+}
+
+void write_add_ckn(const std::string& path) {
+    std::ofstream out(path);
+    out << "{\n";
+    out << "  \"constants\": {\n";
+    out << "    \"M_Pl_red_GeV\": " << json_num(M_PL_RED) << ",\n";
+    out << "    \"M_Pl_full_GeV\": " << json_num(M_PL_FULL) << ",\n";
+    out << "    \"V_EW_GeV\": " << json_num(V_EW) << ",\n";
+    out << "    \"m_H_obs_GeV\": " << json_num(M_H_OBS) << ",\n";
+    out << "    \"Gamma_H_PDG_GeV\": " << json_num(GAMMA_H_PDG) << ",\n";
+    out << "    \"Gamma_H_KP_GeV\": " << json_num(GAMMA_H_KP) << ",\n";
+    out << "    \"g_star_SM\": " << json_num(G_STAR_SM) << "\n";
+    out << "  },\n";
+
+    double L_pdg = 1.0 / GAMMA_H_PDG;
+    double L_kp = 1.0 / GAMMA_H_KP;
+    double M_D_ref = 1.0e9;
+    double c_gam_bb = 3.0 * (2.0 * 2.79 * 2.79 / (V_EW * V_EW)) / (16.0 * PI);
+    double c_gam_pdg = GAMMA_H_PDG / M_H_OBS;
+    double kappa_loop = 1.0 / (4.0 * PI);
+
+    out << "  \"n0_reference\": {\n";
+    out << "    \"Lambda_4d_unit_Mred_KP\": " << json_num(std::sqrt(M_PL_RED / L_kp)) << ",\n";
+    out << "    \"Lambda_4d_unit_Mfull_KP\": " << json_num(std::sqrt(M_PL_FULL / L_kp)) << ",\n";
+    out << "    \"Lambda_4d_th_g1_PDG\": " << json_num(ckn_lambda_4d(L_pdg, 1.0, false)) << ",\n";
+    out << "    \"Lambda_4d_th_gSM_PDG\": " << json_num(ckn_lambda_4d(L_pdg, G_STAR_SM, false)) << ",\n";
+    out << "    \"Lambda_4d_zpe_g1_PDG\": " << json_num(ckn_lambda_4d(L_pdg, 1.0, true)) << ",\n";
+    out << "    \"tuning_ratio_Lambda_over_MPl\": " << json_num(std::sqrt(M_PL_RED / L_kp) / M_PL_RED) << ",\n";
+    out << "    \"tuning_ratio_mH2_Lambda2_over_MPl2\": " << json_num((M_PL_RED / L_kp) / (M_PL_RED * M_PL_RED)) << ",\n";
+    out << "    \"Lambda_4d_over_4pi_GeV\": " << json_num(std::sqrt(M_PL_RED / L_pdg) / (4.0 * PI)) << ",\n";
+    out << "    \"c_Gamma_bb_mB2p79\": " << json_num(c_gam_bb) << ",\n";
+    out << "    \"c_Gamma_PDG_fixed_lambda\": " << json_num(c_gam_pdg) << "\n";
+    out << "  },\n";
+
+    out << "  \"extra_dim_table\": [\n";
+    for (int n = 0; n <= 6; ++n) {
+        int d = 3 + n;
+        double om = omega_sphere(n + 2);
+        double kE_th = rho_th_coeff(d);
+        double kS_th = s_th_coeff(d);
+        double kE_zpe = rho_zpe_coeff(d);
+        double cE_I_g1 = std::pow(0.5 * (n + 2) * om / kE_th, 1.0 / (n + 4));
+        double cE_IIa_g1 = std::pow(4.0 * PI / kE_th, 1.0 / (n + 4));
+        double cS_I_g1 = std::pow(2.0 * PI * om / kS_th, 1.0 / (n + 3));
+
+        double R_1e9 = (n == 0) ? 0.0 : add_radius(n, M_D_ref);
+        double R_inv_1e9 = (n == 0) ? 0.0 : 1.0 / R_1e9;
+        double R_1e9_m = R_1e9 * HBAR_C_GEV_M;
+
+        double Lam_bulk_I_g1 = ckn_lambda_bulk_regime1(n, M_D_ref, L_pdg, 1.0, false);
+        double Lam_bulk_IIa_g1 = ckn_lambda_bulk_regime2a(n, M_D_ref, L_pdg, 1.0, false);
+        double Lam_bulk_IIa_gSM = ckn_lambda_bulk_regime2a(n, M_D_ref, L_pdg, G_STAR_SM, false);
+        double Lam_bulk_IIa_zpe1 = ckn_lambda_bulk_regime2a(n, M_D_ref, L_pdg, 1.0, true);
+        double Lam_bulk_unit = (n == 0) ? std::sqrt(M_PL_RED / L_pdg)
+                                        : M_D_ref * std::pow(M_D_ref * L_pdg, -2.0 / (n + 4));
+        double Lam_S_bulk_I_g1 = ckn_entropy_bulk_regime1(n, M_D_ref, L_pdg, 1.0);
+        double Lam_brane_I_g1 = ckn_lambda_brane_regime1(n, M_D_ref, L_pdg, 1.0, false);
+        double Lam_brane_unit = (n == 0) ? std::sqrt(M_PL_RED / L_pdg)
+                                         : M_D_ref * std::pow(M_D_ref * L_pdg, 0.25 * (n - 2));
+        double Lam_4d_g1 = ckn_lambda_4d(L_pdg, 1.0, false);
+        double Lam_S_brane_I_g1 = ckn_entropy_brane_regime1(n, M_D_ref, L_pdg, 1.0);
+
+        // Determine actual regime at M_D = 1e9 GeV, L_ir = L_pdg
+        std::string regime_bulk = "4D_IIb";
+        double Lam_bulk_actual_g1 = Lam_4d_g1;
+        if (n > 0) {
+            if (L_pdg < R_1e9) {
+                regime_bulk = "I";
+                Lam_bulk_actual_g1 = Lam_bulk_I_g1;
+            } else if (Lam_bulk_IIa_g1 > R_inv_1e9) {
+                regime_bulk = "IIa";
+                Lam_bulk_actual_g1 = Lam_bulk_IIa_g1;
+            } else {
+                regime_bulk = "IIb";
+                Lam_bulk_actual_g1 = Lam_4d_g1;
+            }
+        }
+        std::string regime_brane = "4D_II";
+        double Lam_brane_actual_g1 = Lam_4d_g1;
+        if (n > 0 && L_pdg < R_1e9) {
+            regime_brane = "brane_I";
+            Lam_brane_actual_g1 = Lam_brane_I_g1;
+        }
+
+        // Exact M_D_cross where R(M_D) = L_pdg:
+        // (2 pi M_D L_pdg)^n = (M_Pl_red / M_D)^2  =>  M_D^{n+2} = M_Pl_red^2 / (2 pi L_pdg)^n
+        double M_D_cross = (n == 0) ? M_PL_RED
+                                    : std::pow(M_PL_RED * M_PL_RED / std::pow(2.0 * PI * L_pdg, n), 1.0 / (n + 2));
+
+        // Exact M_D_nat where Lambda_bulk_I(g=1)/(4 pi) = m_H_obs (and IIa version, and unit-prefactor version)
+        double target_Lam = 4.0 * PI * M_H_OBS;
+        double M_D_nat_I_g1 = std::pow(target_Lam / cE_I_g1 * std::pow(L_pdg, 2.0 / (n + 4)),
+                                       static_cast<double>(n + 4) / (n + 2));
+        double M_D_nat_IIa_g1 = std::pow(target_Lam / cE_IIa_g1 * std::pow(L_pdg, 2.0 / (n + 4)),
+                                         static_cast<double>(n + 4) / (n + 2));
+        double M_D_nat_unit = std::pow(target_Lam * std::pow(L_pdg, 2.0 / (n + 4)),
+                                       static_cast<double>(n + 4) / (n + 2));
+        double R_inv_at_nat_I = (n == 0) ? M_PL_RED : 1.0 / add_radius(n, M_D_nat_I_g1);
+        double R_inv_at_nat_IIa = (n == 0) ? M_PL_RED : 1.0 / add_radius(n, M_D_nat_IIa_g1);
+        double M_D_nat_PDGconv_I = M_D_nat_I_g1 * std::pow(8.0 * PI, 1.0 / (n + 2));
+
+        // Self-consistent Higgs-width fixed point on fixed-lambda (linear) branch using bulk regime IIa/I
+        // m_H* = (kappa_loop * cE)^{(n+4)/(n+2)} * c_gam^{2/(n+2)} * M_D
+        double mH_star_bb_MPl = std::pow(kappa_loop * cE_I_g1, static_cast<double>(n + 4) / (n + 2)) *
+                                std::pow(c_gam_bb, 2.0 / (n + 2)) * M_PL_RED;
+        double mH_star_bb_1e9 = std::pow(kappa_loop * cE_I_g1, static_cast<double>(n + 4) / (n + 2)) *
+                                std::pow(c_gam_bb, 2.0 / (n + 2)) * M_D_ref;
+        double mH_star_pdg_1e9 = std::pow(kappa_loop * cE_I_g1, static_cast<double>(n + 4) / (n + 2)) *
+                                 std::pow(c_gam_pdg, 2.0 / (n + 2)) * M_D_ref;
+        double mH_star_unit_1e9 = std::pow(kappa_loop, static_cast<double>(n + 4) / (n + 2)) *
+                                  std::pow(c_gam_pdg, 2.0 / (n + 2)) * M_D_ref;
+        // Stability exponent d ln F / d ln mH on bb branch and WW/ZZ branch
+        double gamma_bb = 2.0 / (n + 4);
+        double gamma_ww = 6.0 / (n + 4);
+
+        // Numerical root of mH - kappa_loop * Lambda_bulk_I(M_D_ref, 1/higgs_width(mH, true)) = 0
+        // Search on the WW/ZZ branch mH in [165, 1e12] (for fixed v = V_EW)
+        double mH_fp_ww = std::numeric_limits<double>::quiet_NaN();
+        double deriv_fp_ww = std::numeric_limits<double>::quiet_NaN();
+        auto f_res = [&](double lm) {
+            double mh = std::exp(lm);
+            double gam = higgs_width(mh, true);
+            double F = kappa_loop * ckn_lambda_bulk_regime1(n, M_D_ref, 1.0 / gam, 1.0, false);
+            return std::log(F) - lm;
+        };
+        double prev_lm = std::log(165.0);
+        double prev_v = f_res(prev_lm);
+        for (int i = 1; i <= 2000; ++i) {
+            double lm = std::log(165.0) + i * (std::log(1e12) - std::log(165.0)) / 2000.0;
+            double v = f_res(lm);
+            if (prev_v * v < 0.0) {
+                double lo = prev_lm, hi = lm, vlo = prev_v;
+                for (int it = 0; it < 100; ++it) {
+                    double mid = 0.5 * (lo + hi);
+                    double vm = f_res(mid);
+                    if (vlo * vm <= 0.0) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                        vlo = vm;
+                    }
+                }
+                double lm_root = 0.5 * (lo + hi);
+                mH_fp_ww = std::exp(lm_root);
+                double eps = 1e-6;
+                deriv_fp_ww = 1.0 + (f_res(lm_root + eps) - f_res(lm_root - eps)) / (2.0 * eps);
+                break;
+            }
+            prev_lm = lm;
+            prev_v = v;
+        }
+
+        // Fixed-point check at M_D = 1e9 for fixed_v=false (should reproduce mH_star_pdg_1e9)
+        double mH_num_lin = mH_star_pdg_1e9;
+        double gam_lin = higgs_width(mH_num_lin, false);
+        double rel_err_fp_lin = std::abs(
+            mH_num_lin - kappa_loop * ckn_lambda_bulk_regime1(n, M_D_ref, 1.0 / gam_lin, 1.0, false)) / mH_num_lin;
+
+        out << "    {\n";
+        out << "      \"n\": " << n << ",\n";
+        out << "      \"d_space\": " << d << ",\n";
+        out << "      \"Omega_n_plus_2\": " << json_num(om) << ",\n";
+        out << "      \"kappa_E_th\": " << json_num(kE_th) << ",\n";
+        out << "      \"kappa_S_th\": " << json_num(kS_th) << ",\n";
+        out << "      \"kappa_E_zpe\": " << json_num(kE_zpe) << ",\n";
+        out << "      \"cE_bulk_I_g1\": " << json_num(cE_I_g1) << ",\n";
+        out << "      \"cE_bulk_IIa_g1\": " << json_num(cE_IIa_g1) << ",\n";
+        out << "      \"cS_bulk_I_g1\": " << json_num(cS_I_g1) << ",\n";
+        out << "      \"R_at_1e9_GeV_inv\": " << json_num(R_1e9) << ",\n";
+        out << "      \"R_inv_at_1e9_GeV\": " << json_num(R_inv_1e9) << ",\n";
+        out << "      \"R_at_1e9_meters\": " << json_num(R_1e9_m) << ",\n";
+        out << "      \"regime_bulk_1e9\": \"" << regime_bulk << "\",\n";
+        out << "      \"regime_brane_1e9\": \"" << regime_brane << "\",\n";
+        out << "      \"Lambda_bulk_I_g1_1e9\": " << json_num(Lam_bulk_I_g1) << ",\n";
+        out << "      \"Lambda_bulk_IIa_g1_1e9\": " << json_num(Lam_bulk_IIa_g1) << ",\n";
+        out << "      \"Lambda_bulk_IIa_gSM_1e9\": " << json_num(Lam_bulk_IIa_gSM) << ",\n";
+        out << "      \"Lambda_bulk_IIa_zpe1_1e9\": " << json_num(Lam_bulk_IIa_zpe1) << ",\n";
+        out << "      \"Lambda_bulk_unit_1e9\": " << json_num(Lam_bulk_unit) << ",\n";
+        out << "      \"Lambda_bulk_actual_g1_1e9\": " << json_num(Lam_bulk_actual_g1) << ",\n";
+        out << "      \"Lambda_S_bulk_I_g1_1e9\": " << json_num(Lam_S_bulk_I_g1) << ",\n";
+        out << "      \"Lambda_brane_I_g1_1e9\": " << json_num(Lam_brane_I_g1) << ",\n";
+        out << "      \"Lambda_brane_unit_1e9\": " << json_num(Lam_brane_unit) << ",\n";
+        out << "      \"Lambda_brane_actual_g1_1e9\": " << json_num(Lam_brane_actual_g1) << ",\n";
+        out << "      \"Lambda_S_brane_I_g1_1e9\": " << json_num(Lam_S_brane_I_g1) << ",\n";
+        out << "      \"M_D_cross_GeV\": " << json_num(M_D_cross) << ",\n";
+        out << "      \"M_D_nat_I_g1_GeV\": " << json_num(M_D_nat_I_g1) << ",\n";
+        out << "      \"M_D_nat_IIa_g1_GeV\": " << json_num(M_D_nat_IIa_g1) << ",\n";
+        out << "      \"M_D_nat_unit_GeV\": " << json_num(M_D_nat_unit) << ",\n";
+        out << "      \"M_D_nat_PDGconv_I_GeV\": " << json_num(M_D_nat_PDGconv_I) << ",\n";
+        out << "      \"R_inv_at_nat_I_GeV\": " << json_num(R_inv_at_nat_I) << ",\n";
+        out << "      \"R_inv_at_nat_IIa_GeV\": " << json_num(R_inv_at_nat_IIa) << ",\n";
+        out << "      \"mH_star_bb_MPl_GeV\": " << json_num(mH_star_bb_MPl) << ",\n";
+        out << "      \"mH_star_bb_1e9_GeV\": " << json_num(mH_star_bb_1e9) << ",\n";
+        out << "      \"mH_star_pdg_1e9_GeV\": " << json_num(mH_star_pdg_1e9) << ",\n";
+        out << "      \"mH_star_unit_1e9_GeV\": " << json_num(mH_star_unit_1e9) << ",\n";
+        out << "      \"fp_lin_rel_err\": " << json_num(rel_err_fp_lin) << ",\n";
+        out << "      \"gamma_bb\": " << json_num(gamma_bb) << ",\n";
+        out << "      \"gamma_ww_asymp\": " << json_num(gamma_ww) << ",\n";
+        out << "      \"mH_fp_ww_fixed_v_1e9\": " << json_num(mH_fp_ww) << ",\n";
+        out << "      \"deriv_fp_ww_fixed_v_1e9\": " << json_num(deriv_fp_ww) << "\n";
+        out << "    }" << (n < 6 ? "," : "") << "\n";
+    }
+    out << "  ]\n";
+    out << "}\n";
+}
+
+// ============================================================================
+// Module 2: Heavy-sector 1-loop threshold & Blinov-Draper depleted DOS
+// ============================================================================
+
+double hard_cutoff_4d(double mu_ir, double lam_uv, double M) {
+    // Cancel-free evaluation of int_{mu^2}^{lam^2} k^2 dk^2 / (k^2 + M^2)
+    // = (lam^2 - mu^2) - M^2 * ln((lam^2 + M^2) / (mu^2 + M^2))
+    double a = lam_uv * lam_uv - mu_ir * mu_ir;
+    double b = mu_ir * mu_ir + M * M;
+    double u = a / b;
+    if (std::abs(u) < 1e-2) {
+        double diff = 0.0;
+        double pow_u = u * u;
+        for (int k = 2; k <= 30; ++k) {
+            double term = ((k % 2 == 0) ? 1.0 : -1.0) * pow_u / k;
+            diff += term;
+            if (std::abs(term) < 1e-18 * std::abs(diff)) break;
+            pow_u *= u;
+        }
+        return b * diff + mu_ir * mu_ir * std::log1p(u);
+    }
+    return a - M * M * std::log1p(u);
+}
+
+double dos_part1_exact(double x) {
+    // int_0^1 u^2 / sqrt(u^2 + x^2) du (cancel-free for both small and large x)
+    if (x == 0.0) return 0.5;
+    if (x > 5.0) {
+        double inv_x2 = 1.0 / (x * x);
+        double ck = 1.0;
+        double sum = ck / 3.0;
+        double xp = 1.0;
+        for (int k = 1; k <= 25; ++k) {
+            ck *= -(2.0 * k - 1.0) / (2.0 * k);
+            xp *= inv_x2;
+            double term = ck * xp / (2.0 * k + 3.0);
+            sum += term;
+            if (std::abs(term) < 1e-18 * std::abs(sum)) break;
+        }
+        return sum / x;
+    }
+    return 0.5 * (std::sqrt(1.0 + x * x) - x * x * std::asinh(1.0 / x));
+}
+
+double dos_integral_ratio(double x, double n, double Mp_over_ehat) {
+    // Dimensionless J(x; n) = (1/ehat^2) * [ int_0^ehat e^2/sqrt(e^2+M^2) de + ehat^{3n} int_ehat^{Mp} e^{2-3n}/sqrt(e^2+M^2) de ]
+    // with x = M / ehat.
+    // Part 1: int_0^1 u^2 / sqrt(u^2 + x^2) du (exact elementary formula!)
+    double part1 = dos_part1_exact(x);
+    // Part 2: int_1^{Mp/ehat} u^{2-3n} / sqrt(u^2 + x^2) du
+    // Change variable t = u^{-(3n-2)} so u = t^{-1/(3n-2)}, or log-variable s = ln(u) for smooth quadrature
+    double smax = std::log(Mp_over_ehat);
+    // Split at s = log(max(1, 5x)) if in range for rock-solid accuracy across huge x
+    auto integrand = [n, x](double s) {
+        double u = std::exp(s);
+        // u^{3-3n} / sqrt(u^2 + x^2)
+        if (x > 1e6 * u) {
+            return std::exp((3.0 - 3.0 * n) * s) / x / std::sqrt(1.0 + (u / x) * (u / x));
+        }
+        return std::exp((2.0 - 3.0 * n) * s) / std::sqrt(1.0 + (x / u) * (x / u));
+    };
+    double part2 = 0.0;
+    std::vector<double> knots = {0.0};
+    for (double val : {1.0, 10.0, 100.0, 1e4, 1e6, 1e8, 1e10}) {
+        if (val > 0.0 && val < smax) knots.push_back(val);
+    }
+    if (x > 1.0) {
+        double sx = std::log(x);
+        if (sx > 0.0 && sx < smax) knots.push_back(sx);
+        if (sx + 2.0 < smax) knots.push_back(sx + 2.0);
+    }
+    knots.push_back(smax);
+    std::sort(knots.begin(), knots.end());
+    for (size_t i = 0; i + 1 < knots.size(); ++i) {
+        if (knots[i + 1] - knots[i] < 1e-14) continue;
+        part2 += gl_integrate(integrand, knots[i], knots[i + 1], 16, 16);
+    }
+    return part1 + part2;
+}
+
+double dos_exact_n2_inf(double x) {
+    // Exact closed form for n=2, Mp -> infinity:
+    // Part 1: 0.5*(sqrt(1+x^2) - x^2 asinh(1/x))
+    // Part 2: int_1^inf u^{-4} / sqrt(u^2 + x^2) du
+    // Substitute u = x sinh(t) or t = 1/u: int_0^1 t^3 / sqrt(1 + x^2 t^2) dt
+    // Let w = sqrt(1 + x^2 t^2), w^2 = 1 + x^2 t^2, t^2 = (w^2-1)/x^2, t dt = w dw / x^2
+    // => (1/x^4) int_1^{sqrt(1+x^2)} (w^2 - 1) dw = [w^3/3 - w]_1^{sqrt(1+x^2)} / x^4
+    // = (sqrt(1+x^2) * (x^2 - 2) + 2) / (3 x^4)
+    if (x == 0.0) return 0.75; // 1/2 + 1/4 = 3/4 = 3n/(2(3n-2)) at n=2
+    double part1 = dos_part1_exact(x);
+    double part2;
+    if (x < 0.25) {
+        // Cancel-free binomial series for int_0^1 t^3 / sqrt(1 + x^2 t^2) dt
+        double x2 = x * x;
+        double ck = 1.0;
+        double sum = ck / 4.0;
+        double xp = 1.0;
+        for (int k = 1; k <= 30; ++k) {
+            ck *= -(2.0 * k - 1.0) / (2.0 * k);
+            xp *= x2;
+            double term = ck * xp / (2.0 * k + 4.0);
+            sum += term;
+            if (std::abs(term) < 1e-18 * std::abs(sum)) break;
+        }
+        part2 = sum;
+    } else {
+        double s = std::sqrt(1.0 + x * x);
+        part2 = (s * (x * x - 2.0) + 2.0) / (3.0 * x * x * x * x);
+    }
+    return part1 + part2;
+}
+
+void write_threshold_dos(const std::string& path) {
+    std::ofstream out(path);
+    out << "{\n";
+    double ehat_higgs = std::sqrt(M_PL_RED * GAMMA_H_PDG);
+    out << "  \"ehat_higgs_n2_GeV\": " << json_num(ehat_higgs) << ",\n";
+    out << "  \"delta_mH2_real_scalar_coeff_n2_GeV2\": " << json_num(0.75 / (8.0 * PI * PI) * ehat_higgs * ehat_higgs) << ",\n";
+    out << "  \"M_S_decouple_v2_n2_GeV\": " << json_num((2.0 / (24.0 * PI * PI)) * std::pow(ehat_higgs, 3) / (V_EW * V_EW)) << ",\n";
+
+    // Hard 4D cutoff scan at L = 1/Gamma_H_PDG (Lambda = sqrt(M_Pl_red/L) = ehat_higgs)
+    std::vector<double> ms_vals = {1e2, 1e3, 1e5, 1e7, 1e8, 1e9, 1e11, 1e14, 1e18};
+    out << "  \"hard_cutoff_scan\": [\n";
+    for (size_t i = 0; i < ms_vals.size(); ++i) {
+        double ms = ms_vals[i];
+        double lam = ehat_higgs;
+        double mu_ir = GAMMA_H_PDG;
+        double I_fixed_ir = hard_cutoff_4d(mu_ir, lam, ms) / (32.0 * PI * PI);
+        double lam_self = (ms <= M_PL_RED) ? std::sqrt(M_PL_RED * ms) : ms;
+        double I_self = (ms <= M_PL_RED) ? hard_cutoff_4d(ms, lam_self, ms) / (32.0 * PI * PI) : 0.0;
+        double asymp_heavy = (lam * lam * lam * lam) / (64.0 * PI * PI * ms * ms);
+        out << "    {\"M_S_GeV\": " << json_num(ms)
+            << ", \"dmH2_over_kS_fixed_LH\": " << json_num(I_fixed_ir)
+            << ", \"dmH2_over_kS_heavy_asymp\": " << json_num(asymp_heavy)
+            << ", \"Lambda_self_GeV\": " << json_num(lam_self)
+            << ", \"dmH2_over_kS_self_diamond\": " << json_num(I_self)
+            << "}" << (i + 1 < ms_vals.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    // Depleted DOS quadrature scan
+    std::vector<double> n_vals = {1.2, 4.0 / 3.0, 1.5, 2.0, 3.0};
+    std::vector<double> x_vals = {1e-4, 1e-2, 1e-1, 1.0, 1e1, 1e2, 1e4};
+    double Mp_ratio = 1.0e11; // ehat ~ 1e8, M_Pl ~ 2.4e18 -> ratio ~ 2.4e10, use 1e11 for near-inf convergence
+    out << "  \"dos_quadrature\": [\n";
+    bool first = true;
+    for (double nv : n_vals) {
+        double asymp_light = 3.0 * nv / (2.0 * (3.0 * nv - 2.0));
+        double asymp_heavy_coef = nv / (3.0 * (nv - 1.0));
+        for (double xv : x_vals) {
+            double j_num = dos_integral_ratio(xv, nv, Mp_ratio);
+            double j_exact = (std::abs(nv - 2.0) < 1e-12) ? dos_exact_n2_inf(xv) : std::numeric_limits<double>::quiet_NaN();
+            double rel_err = std::isfinite(j_exact) ? std::abs(j_num - j_exact) / j_exact : std::numeric_limits<double>::quiet_NaN();
+            if (!first) out << ",\n";
+            first = false;
+            out << "    {\"n\": " << json_num(nv)
+                << ", \"x_M_over_ehat\": " << json_num(xv)
+                << ", \"J_num\": " << json_num(j_num)
+                << ", \"J_exact_n2\": " << json_num(j_exact)
+                << ", \"rel_err_n2\": " << json_num(rel_err)
+                << ", \"asymp_light\": " << json_num(asymp_light)
+                << ", \"asymp_heavy\": " << json_num(asymp_heavy_coef / xv)
+                << "}";
+        }
+    }
+    out << "\n  ]\n";
+    out << "}\n";
+}
+
+// ============================================================================
+// Module 3: P(X) & K-chameleon Higgs classicalizer numerics + ODE solver
+// ============================================================================
+
+double solve_cubic_u(double x) {
+    // Unique real positive root of u^3 + u = 1/x^2 via Cardano's formula
+    double q = 1.0 / (x * x);
+    double d = std::sqrt(0.25 * q * q + 1.0 / 27.0);
+    double u = std::cbrt(0.5 * q + d) - std::cbrt(d - 0.5 * q);
+    // 2 Newton steps for full machine precision
+    for (int i = 0; i < 3; ++i) {
+        double f = u * u * u + u - q;
+        double fp = 3.0 * u * u + 1.0;
+        u -= f / fp;
+    }
+    return u;
+}
+
+double ein_real(double z) {
+    // Ein(z) = int_0^z (1 - e^{-t})/t dt
+    if (z <= 0.0) return 0.0;
+    if (z <= 1.0) {
+        double sum = 0.0, term = z;
+        for (int k = 1; k <= 80; ++k) {
+            sum += term / k;
+            term *= -z / (k + 1);
+            if (std::abs(term) < 1e-18) break;
+        }
+        return sum;
+    }
+    // Split into [0, 1] + [1, z] via Gauss-Legendre in log(t)
+    double base = ein_real(1.0);
+    double lz = std::log(z);
+    int panels = std::max(8, static_cast<int>(lz * 8));
+    auto f = [](double s) {
+        double t = std::exp(s);
+        return 1.0 - std::exp(-t);
+    };
+    return base + gl_integrate(f, 0.0, lz, panels, 16);
+}
+
+void write_classicalizer(const std::string& path) {
+    std::ofstream out(path);
+    out << "{\n";
+
+    // Exact integral c_0 = int_0^inf u(x) dx = int_0^inf (u + u^3)^{-1/2} du
+    // Transform u = tan^2(theta) => du = 2 tan(theta) sec^2(theta) dtheta
+    // => 2 int_0^{pi/2} sec^2(theta) / sqrt(1 + tan^4(theta)) dtheta
+    // Better: u = sinh(t) or split at u = 1:
+    //   int_0^1 (u+u^3)^{-1/2} du with u = t^2 => int_0^1 2/sqrt(1+t^4) dt
+    //   int_1^inf (u+u^3)^{-1/2} du with u = 1/t^2 => int_0^1 2/sqrt(1+t^4) dt
+    // AMAZING symmetry: c_0 = 4 int_0^1 dt / sqrt(1 + t^4) !
+    double c0_num = 4.0 * gl_integrate([](double t) { return 1.0 / std::sqrt(1.0 + t * t * t * t); }, 0.0, 1.0, 32, 16);
+    double g14 = std::tgamma(0.25);
+    double c0_exact = g14 * g14 / (2.0 * std::sqrt(PI));
+
+    out << "  \"c0_quadrature\": " << json_num(c0_num) << ",\n";
+    out << "  \"c0_exact_Gamma\": " << json_num(c0_exact) << ",\n";
+    out << "  \"c0_rel_err\": " << json_num(std::abs(c0_num - c0_exact) / c0_exact) << ",\n";
+
+    // Also compute int_{x0}^inf u(x) dx = c0 - int_0^{x0} u(x) dx
+    // Note int_0^{x0} u(x) dx via u = 1/t^2 (t from 0 to t_max where x = (u+u^3)^{-1/2} = x0)
+    auto I_from_x0 = [&](double x0) {
+        double u0 = solve_cubic_u(x0);
+        // int_{x0}^inf u(x) dx = int_0^{u0} (u+u^3)^{-1/2} du - x0 * u0
+        // (since [x u]_{x0}^inf = -x0 u0!)
+        double t0 = std::sqrt(u0);
+        double integral;
+        if (u0 <= 1.0) {
+            integral = 2.0 * gl_integrate([](double t) { return 1.0 / std::sqrt(1.0 + t * t * t * t); }, 0.0, t0, 32, 16);
+        } else {
+            double half_c0 = 0.5 * c0_exact;
+            double s0 = 1.0 / t0;
+            integral = c0_exact - 2.0 * gl_integrate([](double s) { return 1.0 / std::sqrt(1.0 + s * s * s * s); }, 0.0, s0, 32, 16);
+            (void)half_c0;
+        }
+        return integral - x0 * u0;
+    };
+
+    // Zero-crossing x0 where I_from_x0(x0) = v / (R_V * Lambda_*^2)
+    std::vector<double> vr_vals = {1.0, 0.1, 0.01, 1e-3, 1e-6};
+    out << "  \"zero_crossings\": [\n";
+    for (size_t i = 0; i < vr_vals.size(); ++i) {
+        double vr = vr_vals[i];
+        double lo = 1e-18, hi = 1e12;
+        for (int it = 0; it < 200; ++it) {
+            double mid = std::exp(0.5 * (std::log(lo) + std::log(hi)));
+            double val = I_from_x0(mid);
+            if (val > vr) lo = mid; else hi = mid;
+        }
+        double x0 = std::exp(0.5 * (std::log(lo) + std::log(hi)));
+        double x0_asymp = std::pow((c0_exact - vr) / 3.0, 3.0);
+        out << "    {\"v_over_RV_Lam2\": " << json_num(vr)
+            << ", \"x0\": " << json_num(x0)
+            << ", \"x0_small_asymp\": " << json_num(x0_asymp)
+            << ", \"check_residual\": " << json_num(I_from_x0(x0) - vr)
+            << "}" << (i + 1 < vr_vals.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    // Profile table for E/Lambda_* = 1e8, g0 = 0.3, Lambda_A = 2 * Lambda_*, comparing:
+    //   a = zeta, a = zeta^{1/3}, a = 2*Ein(zeta), f_2 = (1 + zeta)^2 (all on the positive-rho BC rho' < 0 with v/Lambda_* = 0.25)
+    double E_over_L = 1.0e8;
+    double RV_L = std::sqrt(E_over_L / (4.0 * PI));
+    double g0 = 0.3;
+    double LA_over_L = 2.0;
+    double v_over_L = 0.246; // illustrative v/Lambda_* (with Lambda_* = 1 TeV)
+    std::vector<double> x_grid = {1e-5, 1e-4, 1e-3, 1e-2, 0.1, 0.5, 1.0, 5.0, 50.0, 500.0};
+
+    // Also compute exact max of (1 - e^{-z}) / sqrt(2 z)
+    double lo_z = 0.5, hi_z = 2.5;
+    for (int it = 0; it < 120; ++it) {
+        double mid = 0.5 * (lo_z + hi_z);
+        double g = (1.0 + 2.0 * mid) * std::exp(-mid) - 1.0;
+        if (g > 0.0) lo_z = mid; else hi_z = mid;
+    }
+    double z_star = 0.5 * (lo_z + hi_z);
+    double ein_peak = (1.0 - std::exp(-z_star)) / std::sqrt(2.0 * z_star);
+    out << "  \"ein_zeta_star\": " << json_num(z_star) << ",\n";
+    out << "  \"ein_peak_factor\": " << json_num(ein_peak) << ",\n";
+    out << "  \"RV_times_Lambda_star\": " << json_num(RV_L) << ",\n";
+
+    out << "  \"chameleon_profiles\": [\n";
+    for (size_t i = 0; i < x_grid.size(); ++i) {
+        double x = x_grid[i];
+        double u = solve_cubic_u(x);
+        double rho_L = v_over_L + RV_L * I_from_x0(x); // positive-rho BC (mathcal{E} -> -mathcal{E})
+        double r_L = x * RV_L;
+        double Z_perp = 1.0 + u * u;
+        double Z_r = 1.0 + 3.0 * u * u;
+        double cs_r2 = Z_r / Z_perp;
+        double LamB_over_L = std::sqrt(Z_perp); // transverse canonicalization
+        double zeta = (rho_L * rho_L) / (2.0 * LA_over_L * LA_over_L);
+
+        // Model A: a(zeta) = zeta (2611.30764v1 Sec 3.3.2)
+        double a_lin = zeta, ap_lin = 1.0;
+        double mcov_lin = g0 * std::exp(-0.5 * a_lin) * rho_L / LamB_over_L;
+        double mimp_lin = 0.5 * ap_lin * rho_L * u / (LA_over_L * LA_over_L * LamB_over_L);
+
+        // Model B: a(zeta) = zeta^{1/3} (sub-critical non-entire power law)
+        double a_13 = std::cbrt(zeta), ap_13 = (1.0 / 3.0) * std::pow(zeta, -2.0 / 3.0);
+        double mcov_13 = g0 * std::exp(-0.5 * a_13) * rho_L / LamB_over_L;
+        double mimp_13 = 0.5 * ap_13 * rho_L * u / (LA_over_L * LA_over_L * LamB_over_L);
+
+        // Model C: a_p(zeta) = p * Ein(zeta), p = 2 (entire strictly increasing counterexample!)
+        double p = 2.0;
+        double a_ein = p * ein_real(zeta);
+        double ap_ein = p * (-std::expm1(-zeta)) / zeta;
+        double app_ein = p * ((1.0 + zeta) * std::exp(-zeta) - 1.0) / (zeta * zeta);
+        double mcov_ein = g0 * std::exp(-0.5 * a_ein) * rho_L / LamB_over_L;
+        double mimp_ein = 0.5 * ap_ein * rho_L * u / (LA_over_L * LA_over_L * LamB_over_L);
+        double quart4_ein = std::pow(g0 * std::exp(-0.5 * a_ein) * rho_L, 4.0) / 4.0;
+        // Exact Schrödinger potential V_eff / Lambda_B^2 = (a''/2 + a'^2/4 + a'/r) / Z_perp
+        // Here rho' = -u, rho'' = +du/dr = -(du/dx)/RV_L. Since u + u^3 = x^{-2}, (1+3u^2) du/dx = -2 x^{-3}.
+        double dudx = -2.0 / (x * x * x * (1.0 + 3.0 * u * u));
+        double rho_p = -u;
+        double rho_pp = -dudx / RV_L;
+        double abar_p = ap_ein * rho_L * rho_p / (LA_over_L * LA_over_L);
+        double abar_pp = (app_ein * (rho_L * rho_p / (LA_over_L * LA_over_L)) * (rho_L * rho_p / (LA_over_L * LA_over_L))) +
+                         ap_ein * (rho_p * rho_p + rho_L * rho_pp) / (LA_over_L * LA_over_L);
+        double Veff_over_LB2 = (0.5 * abar_pp + 0.25 * abar_p * abar_p + abar_p / r_L) / Z_perp;
+
+        // Model D: polynomial gauge kinetic f_2(zeta) = (1 + zeta)^2 => a = 2 ln(1 + zeta)
+        double a_poly = 2.0 * std::log(1.0 + zeta);
+        double ap_poly = 2.0 / (1.0 + zeta);
+        double mcov_poly = g0 * std::exp(-0.5 * a_poly) * rho_L / LamB_over_L;
+        double mimp_poly = 0.5 * ap_poly * rho_L * u / (LA_over_L * LA_over_L * LamB_over_L);
+
+        out << "    {\"x\": " << json_num(x)
+            << ", \"u\": " << json_num(u)
+            << ", \"rho_over_L\": " << json_num(rho_L)
+            << ", \"cs_r2\": " << json_num(cs_r2)
+            << ", \"mcov_bare\": " << json_num(g0 * rho_L)
+            << ", \"mcov_lin\": " << json_num(mcov_lin)
+            << ", \"mimp_lin\": " << json_num(mimp_lin)
+            << ", \"mcov_pow13\": " << json_num(mcov_13)
+            << ", \"mimp_pow13\": " << json_num(mimp_13)
+            << ", \"mcov_ein2\": " << json_num(mcov_ein)
+            << ", \"mimp_ein2\": " << json_num(mimp_ein)
+            << ", \"quart4_ein2\": " << json_num(quart4_ein)
+            << ", \"Veff_over_LB2_ein2\": " << json_num(Veff_over_LB2)
+            << ", \"mcov_poly2\": " << json_num(mcov_poly)
+            << ", \"mimp_poly2\": " << json_num(mimp_poly)
+            << "}" << (i + 1 < x_grid.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    // Also integrate ODE for K(zeta, X) = X - f(zeta) X^2 with a = 0, positive-rho BC (rho' = -w < 0)
+    // EOM: dG/dr = -(Lambda_*/Lambda_A)^2 * (1/4) f'(zeta) * rho * w^4 * r^2, where G = r^2 (w + f(zeta) w^3)
+    // Integrate inward in s = ln(r / R_V) from s_max = ln(50) down to s_min = ln(1e-3).
+    // Variables: y0 = G / R_V^2, y1 = rho / Lambda_*
+    auto solve_k_ode = [&](const std::string& label, auto f_fn, auto fp_fn, double rho_inf_L, double RV_L_ode) {
+        double s_max = std::log(50.0);
+        double s_min = std::log(1.0e-3);
+        int steps = 4000;
+        double h = (s_min - s_max) / steps; // negative step (inward)
+        double G_hat = 1.0; // asymptotic Coulomb tail r^2 w -> R_V^2
+        double rho = rho_inf_L + RV_L_ode / 50.0;
+        auto invert_w = [&](double x_val, double Gh, double rho_val) {
+            double z = 0.5 * rho_val * rho_val;
+            double f = f_fn(z);
+            if (f <= 0.0) return Gh / (x_val * x_val);
+            double rhs = Gh / (x_val * x_val * f);
+            double q = rhs;
+            double p = 1.0 / f;
+            // Solve w^3 + p w = q via Cardano
+            double disc = std::sqrt(0.25 * q * q + p * p * p / 27.0);
+            double w = std::cbrt(0.5 * q + disc) - std::cbrt(disc - 0.5 * q);
+            for (int it = 0; it < 4; ++it) {
+                w -= (w * w * w + p * w - q) / (3.0 * w * w + p);
+            }
+            return w;
+        };
+        auto deriv = [&](double s_val, double Gh, double rho_val) {
+            double x_val = std::exp(s_val);
+            double w = invert_w(x_val, Gh, rho_val);
+            double z = 0.5 * rho_val * rho_val;
+            double fp = fp_fn(z);
+            // dG_hat/ds = x * dG_hat/dx = -(1/4) * fp * rho * RV_L * w^4 * x^3
+            // Wait: check dimensions! G = r^2(w+f w^3) has dim L^2. G_hat = G / R_V^2.
+            // dG/dr = -(1/4) f'(zeta) (rho/Lambda_A^2) Lambda_*^2 w^4 r^2.
+            // Setting Lambda_A = Lambda_*: dG_hat/dx = R_V/R_V^2 dG/dr = -(1/4) f'(zeta) (rho/Lambda_*) (R_V Lambda_*) w^4 x^2.
+            // Wait: check rho_L = rho/Lambda_*, d(rho_L)/dx = -R_V Lambda_* w.
+            // Check: dG/dr = -(1/4) (rho/Lambda_*) w^4 r^2 Lambda_*. Multiply by dr/dx / R_V^2 = R_V / R_V^2 = 1/R_V:
+            //   dG_hat/dx = -(1/4) f'(z) rho_L w^4 (x^2 R_V^2) Lambda_* / R_V = -(1/4) f'(z) rho_L (R_V Lambda_*) w^4 x^2!
+            double dGh_ds = -0.25 * fp * rho_val * RV_L_ode * std::pow(w, 4.0) * std::pow(x_val, 3.0);
+            double drho_ds = -RV_L_ode * w * x_val;
+            return std::pair<double, double>{dGh_ds, drho_ds};
+        };
+        bool blew_up = false;
+        double x_blow = 0.0;
+        double x_last = std::exp(s_max), G_last = G_hat, rho_last = rho, w_last = invert_w(x_last, G_hat, rho);
+        double max_ratio_mcov = 0.0;
+        for (int k = 0; k < steps; ++k) {
+            double s = s_max + k * h;
+            auto k1 = deriv(s, G_hat, rho);
+            auto k2 = deriv(s + 0.5 * h, G_hat + 0.5 * h * k1.first, rho + 0.5 * h * k1.second);
+            auto k3 = deriv(s + 0.5 * h, G_hat + 0.5 * h * k2.first, rho + 0.5 * h * k2.second);
+            auto k4 = deriv(s + h, G_hat + h * k3.first, rho + h * k3.second);
+            double Gn = G_hat + (h / 6.0) * (k1.first + 2.0 * k2.first + 2.0 * k3.first + k4.first);
+            double rn = rho + (h / 6.0) * (k1.second + 2.0 * k2.second + 2.0 * k3.second + k4.second);
+            if (!std::isfinite(Gn) || !std::isfinite(rn) || Gn > 1e12 || Gn <= 0.0 || rn <= 0.0 || rn > 1e12) {
+                blew_up = true;
+                x_blow = std::exp(s);
+                break;
+            }
+            G_hat = Gn;
+            rho = rn;
+            x_last = std::exp(s + h);
+            w_last = invert_w(x_last, G_hat, rho);
+            G_last = G_hat;
+            rho_last = rho;
+            max_ratio_mcov = std::max(max_ratio_mcov, g0 * rho_last);
+        }
+        return std::string("    {\"model\": \"") + label + "\", \"blew_up\": " + (blew_up ? "true" : "false") +
+               ", \"x_stop\": " + json_num(blew_up ? x_blow : x_last) +
+               ", \"G_hat_last\": " + json_num(G_last) +
+               ", \"rho_over_L_last\": " + json_num(rho_last) +
+               ", \"w_last\": " + json_num(w_last) +
+               ", \"max_mcov_over_LB_perp\": " + json_num(max_ratio_mcov) + "}";
+    };
+
+    out << "  \"k_chameleon_ode\": [\n";
+    out << solve_k_ode("f_const_1", [](double) { return 1.0; }, [](double) { return 0.0; }, 0.25, 10.0) << ",\n";
+    out << solve_k_ode("f_1_plus_zeta", [](double z) { return 1.0 + z; }, [](double) { return 1.0; }, 0.25, 10.0) << ",\n";
+    out << solve_k_ode("f_1_plus_zeta_sq", [](double z) { return (1.0 + z) * (1.0 + z); },
+                       [](double z) { return 2.0 * (1.0 + z); }, 0.25, 10.0) << ",\n";
+    out << solve_k_ode("f_exp_zeta_small", [](double z) { return std::exp(std::min(z, 200.0)); },
+                       [](double z) { return std::exp(std::min(z, 200.0)); }, 0.25, 10.0) << ",\n";
+    out << solve_k_ode("f_decreasing_inv", [](double z) { return 1.0 / (1.0 + z); },
+                       [](double z) { return -1.0 / ((1.0 + z) * (1.0 + z)); }, 0.25, 10.0) << "\n";
+    out << "  ]\n";
+    out << "}\n";
+}
+
+// ============================================================================
+// Module 4: WGC + Barbieri-Giudice sensitivity scan & constrained optima
+// ============================================================================
+
+void write_wgc_bg(const std::string& path) {
+    std::ofstream out(path);
+    out << "{\n";
+
+    // B-L magnetic obstruction
+    double m_nu_005 = 0.05e-9; // GeV
+    double m_nu_010 = 0.10e-9; // GeV
+    double g_BL_max = 1.0e-24;
+    out << "  \"u1_BL_bounds\": {\n";
+    out << "    \"g_min_mNu_0p05eV_Mred\": " << json_num(m_nu_005 / M_PL_RED) << ",\n";
+    out << "    \"g_min_mNu_0p10eV_Mred\": " << json_num(m_nu_010 / M_PL_RED) << ",\n";
+    out << "    \"g_min_mNu_0p10eV_Mfull\": " << json_num(m_nu_010 / M_PL_FULL) << ",\n";
+    out << "    \"g_max_EotWash\": " << json_num(g_BL_max) << ",\n";
+    out << "    \"Lambda_mag_max_Mred_GeV\": " << json_num(g_BL_max * M_PL_RED) << ",\n";
+    out << "    \"Lambda_mag_max_Mfull_GeV\": " << json_num(g_BL_max * M_PL_FULL) << ",\n";
+    out << "    \"Lambda_mag_min_0p1eV_GeV\": " << json_num(m_nu_010) << "\n";
+    out << "  },\n";
+
+    // Fermionic model constrained optimization across c_loop = (y^2 / 4pi^2) * log(Lambda_EFT / m_L)
+    std::vector<double> c_loops = {1e-6, 1e-4, 1e-3, 1e-2, 0.05, 0.1, 0.15, 0.25, 0.5};
+    out << "  \"fermionic_constrained_opt\": [\n";
+    for (size_t i = 0; i < c_loops.size(); ++i) {
+        double c = c_loops[i];
+        // Analytic optimum on xi / eta = c, 0 < xi < 1, eta > 1 => c < xi < 1:
+        // d/dxi [ 2 + xi/(1-xi) - xi/(c+xi) ] = 1/(1-xi)^2 - c/(c+xi)^2 = 0
+        // => xi_* = sqrt(c) * (1 - sqrt(c)) / (1 + sqrt(c))
+        double sc = std::sqrt(c);
+        double xi_star = sc * (1.0 - sc) / (1.0 + sc);
+        bool interior = (xi_star > c && xi_star < 1.0);
+        double xi_opt = interior ? xi_star : c;
+        double eta_opt = xi_opt / c;
+        double d_mN = xi_opt / (1.0 - xi_opt);
+        double d_mL = eta_opt / (1.0 + eta_opt);
+        double d_mc1 = 2.0 + d_mN - d_mL;
+        double yv_over_mc1 = std::sqrt(2.0 * (1.0 - xi_opt) * (1.0 + eta_opt));
+
+        // Numerical grid check on xi in [c + 1e-9, 1 - 1e-9]
+        double best_grid = 1e30, xi_grid = xi_opt;
+        for (int k = 0; k <= 20000; ++k) {
+            double t = static_cast<double>(k) / 20000.0;
+            double xi = c + (1.0 - c) * (0.0001 + 0.9998 * t);
+            double eta = xi / c;
+            double val = 2.0 + xi / (1.0 - xi) - eta / (1.0 + eta);
+            if (val < best_grid) {
+                best_grid = val;
+                xi_grid = xi;
+            }
+        }
+        // Check exact identity Delta_mc1 >= 4 mc1^2 / (y^2 v^2)
+        double quad_rhs = 4.0 / (yv_over_mc1 * yv_over_mc1);
+        out << "    {\"c_loop\": " << json_num(c)
+            << ", \"interior\": " << (interior ? "true" : "false")
+            << ", \"xi_opt\": " << json_num(xi_opt)
+            << ", \"eta_opt\": " << json_num(eta_opt)
+            << ", \"Delta_mN\": " << json_num(d_mN)
+            << ", \"Delta_mL\": " << json_num(d_mL)
+            << ", \"Delta_mc1\": " << json_num(d_mc1)
+            << ", \"Delta_mc1_grid\": " << json_num(best_grid)
+            << ", \"xi_grid\": " << json_num(xi_grid)
+            << ", \"yv_over_mc1\": " << json_num(yv_over_mc1)
+            << ", \"quad_lb_4_mc1_over_yv_sq\": " << json_num(quad_rhs)
+            << "}" << (i + 1 < c_loops.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    // Magnetic-scale vs fine-tuning trade-off for y = 1, 2, sqrt(4*pi) at Lambda_mag = m_chi1 = g * M_Pl
+    std::vector<double> mchi_over_v = {0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 50.0};
+    out << "  \"magnetic_tuning_tradeoff\": [\n";
+    bool first = true;
+    for (double yv_choice : {1.0, 2.0, std::sqrt(4.0 * PI)}) {
+        for (double r : mchi_over_v) {
+            // Fixed r = m_chi1 / v, with y = yv_choice => 2 (1-xi)(1+eta) = y^2 / r^2
+            // Minimize Delta_mc1 subject to eta > 1, 0 < xi < 1, (1-xi)(1+eta) = K := y^2/(2 r^2)
+            // Substitute 1+eta = K/(1-xi), eta = K/(1-xi) - 1 > 1 => 1-xi < K/2.
+            // Delta_mc1 = 2 + xi/(1-xi) - (1 - (1-xi)/K) = 1 + 1/(1-xi) - 1 + (1-xi)/K = (1-xi)^{-1} + (1-xi)/K!
+            // AM-GM minimum at 1-xi = sqrt(K) (valid if sqrt(K) < K/2 <=> K > 4, and sqrt(K) < 1 <=> K < 1)
+            // Wait: if K >= 1, 1-xi is constrained by (0, 1) and < K/2, so minimum is as 1-xi -> 1^- (xi -> 0^+), giving 1 + 1/K!
+            // If K < 1, 1-xi < K/2 < sqrt(K), so minimum is at 1-xi = K/2 (eta = 1), giving 2/K + 1/2!
+            double K = (yv_choice * yv_choice) / (2.0 * r * r);
+            double d_min_exact = (K >= 2.0) ? (1.0 + 1.0 / K) : (2.0 / K + 0.5);
+            // Also check lower bound 4 r^2 / y^2 = 2 / K
+            double d_quad_lb = 2.0 / K;
+            if (!first) out << ",\n";
+            first = false;
+            out << "    {\"y\": " << json_num(yv_choice)
+                << ", \"mchi1_over_v\": " << json_num(r)
+                << ", \"K\": " << json_num(K)
+                << ", \"Delta_mc1_inf\": " << json_num(d_min_exact)
+                << ", \"Delta_quad_lb\": " << json_num(d_quad_lb)
+                << "}";
+        }
+    }
+    out << "\n  ]\n";
+    out << "}\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string out_dir = (argc >= 2) ? argv[1] : "data";
+    std::filesystem::create_directories(out_dir);
+    write_add_ckn(out_dir + "/slurm_add_ckn.json");
+    write_threshold_dos(out_dir + "/slurm_threshold_dos.json");
+    write_classicalizer(out_dir + "/slurm_classicalizer.json");
+    write_wgc_bg(out_dir + "/slurm_wgc_bg.json");
+    std::cout << "Wrote 4 deterministic JSON datasets to " << out_dir << "\n";
+    return 0;
+}
