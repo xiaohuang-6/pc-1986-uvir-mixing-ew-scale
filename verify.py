@@ -132,7 +132,32 @@ def compute_state():
     brane_dichotomy_holds = True
     bulk_gt_2TeV_all_n1_6 = True
     n1_bulk_Rinv_GeV = None
-    c0_mp_check = mp.mpf(0)
+    nat_I_adm_map = {}
+    nat_IIa_adm_map = {}
+    lin_fp_1e9_adm_reg = {}
+    bb_MPl_adm_reg = {}
+    c_gam_pdg = GAMMA_H_PDG / M_H_OBS
+    c_gam_bb = 3 * (2 * mp.mpf("2.79") ** 2 / V_EW**2) / (16 * mp.pi)
+    kap_mp = 1 / (4 * mp.pi)
+    cE_4d_mp = (4 * mp.pi / mp_rho_th(3)) ** mp.mpf("0.25")
+
+    def mp_bulk_regime(n_val, MD_val, L_val, g_val=1):
+        Lam_4 = (4 * mp.pi / (g_val * mp_rho_th(3))) ** mp.mpf("0.25") * mp.sqrt(M_PL_RED / L_val)
+        if n_val == 0:
+            return "4D_IIb", Lam_4, mp.mpf(0), mp.mpf(0), mp.mpf(0)
+        R_val = 1 / (2 * mp.pi * MD_val) * (M_PL_RED / MD_val) ** (mp.mpf(2) / n_val)
+        kE_v = g_val * mp_rho_th(3 + n_val)
+        om_v = mp_omega(n_val + 2)
+        c1_v = (mp.mpf(n_val + 2) / 2 * om_v / kE_v) ** (mp.mpf(1) / (n_val + 4))
+        c2_v = (4 * mp.pi / kE_v) ** (mp.mpf(1) / (n_val + 4))
+        L1_v = c1_v * MD_val * (MD_val * L_val) ** (-mp.mpf(2) / (n_val + 4))
+        L2_v = c2_v * MD_val * (MD_val * L_val) ** (-mp.mpf(2) / (n_val + 4))
+        if L_val < R_val:
+            return "I", L1_v, R_val, L_val / R_val, L2_v * R_val
+        if L2_v > 1 / R_val:
+            return "IIa", L2_v, R_val, L_val / R_val, L2_v * R_val
+        return "IIb", Lam_4, R_val, L_val / R_val, L2_v * R_val
+
     for row in add_json["extra_dim_table"]:
         n = row["n"]
         d = 3 + n
@@ -162,16 +187,21 @@ def compute_state():
         Lam_brane_I = (mp.mpf(n + 2) / 2 * om_mp / mp_rho_th(3)) ** mp.mpf("0.25") * MD_ref * (
             MD_ref * L_pdg
         ) ** (mp.mpf(n - 2) / 4)
-        Lam_4d = (4 * mp.pi / mp_rho_th(3)) ** mp.mpf("0.25") * mp.sqrt(M_PL_RED / L_pdg)
+        reg_1e9, Lam_act_1e9, R_1e9_chk, L_ov_R_1e9, _ = mp_bulk_regime(n, MD_ref, L_pdg, 1)
+        reg_1e9_sm, Lam_act_1e9_sm, _, _, _ = mp_bulk_regime(n, MD_ref, L_pdg, G_STAR_SM)
+        assert row["regime_bulk_1e9"] == reg_1e9
+        assert row["regime_bulk_gSM_1e9"] == reg_1e9_sm
         max_add_err = max(
             max_add_err,
             rel_err(row["Lambda_bulk_I_g1_1e9"], Lam_I),
             rel_err(row["Lambda_bulk_IIa_g1_1e9"], Lam_IIa),
+            rel_err(row["Lambda_bulk_actual_g1_1e9"], Lam_act_1e9),
+            rel_err(row["Lambda_bulk_actual_gSM_1e9"], Lam_act_1e9_sm),
             rel_err(row["Lambda_brane_I_g1_1e9"], Lam_brane_I),
         )
         if n >= 1:
             R_1e9 = 1 / (2 * mp.pi * MD_ref) * (M_PL_RED / MD_ref) ** (mp.mpf(2) / n)
-            max_add_err = max(max_add_err, rel_err(row["R_at_1e9_GeV_inv"], R_1e9))
+            max_add_err = max(max_add_err, rel_err(row["R_at_1e9_GeV_inv"], R_1e9), rel_err(row["L_over_R_1e9"], L_ov_R_1e9))
             MD_cross = (M_PL_RED**2 / (2 * mp.pi * L_pdg) ** n) ** (mp.mpf(1) / (n + 2))
             max_add_err = max(max_add_err, rel_err(row["M_D_cross_GeV"], MD_cross))
             if L_pdg >= R_1e9:
@@ -184,17 +214,71 @@ def compute_state():
                 bulk_gt_2TeV_all_n1_6 = False
             if n == 1:
                 n1_bulk_Rinv_GeV = 1 / R_1e9
-        # Check M_D_nat_I_g1
+        # Check M_D_nat_I_g1, M_D_nat_IIa_g1, and their compactification admissibility
         target_Lam = 4 * mp.pi * M_H_OBS
         MD_nat_I = (target_Lam / cE_I * L_pdg ** (mp.mpf(2) / (n + 4))) ** (mp.mpf(n + 4) / (n + 2))
-        max_add_err = max(max_add_err, rel_err(row["M_D_nat_I_g1_GeV"], MD_nat_I))
-        # Check linear fixed point
-        c_gam_pdg = GAMMA_H_PDG / M_H_OBS
-        mH_fp_lin = ((1 / (4 * mp.pi)) * cE_I) ** (mp.mpf(n + 4) / (n + 2)) * c_gam_pdg ** (
-            mp.mpf(2) / (n + 2)
-        ) * MD_ref
-        max_add_err = max(max_add_err, rel_err(row["mH_star_pdg_1e9_GeV"], mH_fp_lin))
-        # Check WW/ZZ fixed point residual if finite
+        MD_nat_IIa = (target_Lam / cE_IIa * L_pdg ** (mp.mpf(2) / (n + 4))) ** (mp.mpf(n + 4) / (n + 2))
+        max_add_err = max(
+            max_add_err,
+            rel_err(row["M_D_nat_I_g1_GeV"], MD_nat_I),
+            rel_err(row["M_D_nat_IIa_g1_GeV"], MD_nat_IIa),
+        )
+        if n >= 1:
+            r_i, _, R_i, L_ov_R_i, _ = mp_bulk_regime(n, MD_nat_I, L_pdg, 1)
+            r_2a, _, R_2a, L_ov_R_2a, _ = mp_bulk_regime(n, MD_nat_IIa, L_pdg, 1)
+            assert row["nat_I_g1_adm"]["admissible"] == (L_pdg < R_i)
+            assert row["nat_IIa_g1_adm"]["admissible"] == (L_pdg >= R_2a and target_Lam > 1 / R_2a)
+            assert row["nat_I_g1_adm"]["actual_regime"] == r_i
+            assert row["nat_IIa_g1_adm"]["actual_regime"] == r_2a
+            max_add_err = max(
+                max_add_err,
+                rel_err(row["nat_I_g1_adm"]["L_over_R"], L_ov_R_i),
+                rel_err(row["nat_IIa_g1_adm"]["L_over_R"], L_ov_R_2a),
+            )
+            nat_I_adm_map[n] = bool(row["nat_I_g1_adm"]["admissible"])
+            nat_IIa_adm_map[n] = bool(row["nat_IIa_g1_adm"]["admissible"])
+        # Check linear fixed points using EACH fixed point's OWN lifetime L* = 1 / Gamma_H(mH*)
+        mH_fp_I = (kap_mp * cE_I) ** (mp.mpf(n + 4) / (n + 2)) * c_gam_pdg ** (mp.mpf(2) / (n + 2)) * (M_PL_RED if n == 0 else MD_ref)
+        mH_fp_IIa = (kap_mp * cE_IIa) ** (mp.mpf(n + 4) / (n + 2)) * c_gam_pdg ** (mp.mpf(2) / (n + 2)) * (M_PL_RED if n == 0 else MD_ref)
+        mH_fp_4d = (kap_mp * cE_4d_mp) ** 2 * c_gam_pdg * M_PL_RED
+        max_add_err = max(
+            max_add_err,
+            rel_err(row["mH_star_pdg_1e9_GeV"], mH_fp_I),
+            rel_err(row["fp_pdg_1e9_I"]["mH_star_GeV"], mH_fp_I),
+            rel_err(row["fp_pdg_1e9_IIa"]["mH_star_GeV"], mH_fp_IIa),
+            rel_err(row["fp_pdg_1e9_IIb"]["mH_star_GeV"], mH_fp_4d),
+        )
+        if n >= 1:
+            for key, m_val, br in [
+                ("fp_pdg_1e9_I", mH_fp_I, "I"),
+                ("fp_pdg_1e9_IIa", mH_fp_IIa, "IIa"),
+                ("fp_pdg_1e9_IIb", mH_fp_4d, "IIb"),
+            ]:
+                L_st = 1 / (c_gam_pdg * m_val)
+                r_st, _, R_st, L_ov_R_st, L2aR_st = mp_bulk_regime(n, MD_ref, L_st, 1)
+                exp_adm = (L_st < R_st) if br == "I" else ((L_st >= R_st and 4 * mp.pi * m_val > 1 / R_st) if br == "IIa" else (r_st == "IIb"))
+                assert row[key]["admissible"] == exp_adm
+                assert row[key]["actual_regime"] == r_st
+                max_add_err = max(max_add_err, rel_err(row[key]["L_star_over_R"], L_ov_R_st))
+                if exp_adm:
+                    lin_fp_1e9_adm_reg[n] = br
+            # Check bb_MPl branch admissibility (all n=1..6 must fall into IIb / 4D!)
+            m_bb_I = (kap_mp * cE_I) ** (mp.mpf(n + 4) / (n + 2)) * c_gam_bb ** (mp.mpf(2) / (n + 2)) * M_PL_RED
+            m_bb_IIa = (kap_mp * cE_IIa) ** (mp.mpf(n + 4) / (n + 2)) * c_gam_bb ** (mp.mpf(2) / (n + 2)) * M_PL_RED
+            m_bb_4d = (kap_mp * cE_4d_mp) ** 2 * c_gam_bb * M_PL_RED
+            for key, m_val, br in [
+                ("fp_bb_MPl_I", m_bb_I, "I"),
+                ("fp_bb_MPl_IIa", m_bb_IIa, "IIa"),
+                ("fp_bb_MPl_IIb", m_bb_4d, "IIb"),
+            ]:
+                L_st = 1 / (c_gam_bb * m_val)
+                r_st, _, R_st, _, _ = mp_bulk_regime(n, M_PL_RED, L_st, 1)
+                exp_adm = (L_st < R_st) if br == "I" else ((L_st >= R_st and 4 * mp.pi * m_val > 1 / R_st) if br == "IIa" else (r_st == "IIb"))
+                assert row[key]["admissible"] == exp_adm
+                max_add_err = max(max_add_err, rel_err(row[key]["mH_star_GeV"], m_val))
+                if exp_adm:
+                    bb_MPl_adm_reg[n] = br
+        # Check WW/ZZ fixed point residual using piecewise admissible bulk regime if finite
         if row["mH_fp_ww_fixed_v_1e9"] is not None:
             mh = mp.mpf(str(row["mH_fp_ww_fixed_v_1e9"]))
             xw = 4 * M_W**2 / mh**2
@@ -205,7 +289,8 @@ def compute_state():
             g_ww = (G_F * mh**3 / (8 * mp.sqrt(2) * mp.pi)) * mp.sqrt(1 - xw) * (1 - xw + mp.mpf("0.75") * xw**2)
             g_zz = (G_F * mh**3 / (16 * mp.sqrt(2) * mp.pi)) * mp.sqrt(1 - xz) * (1 - xz + mp.mpf("0.75") * xz**2)
             gam = g_bb + g_ww + g_zz
-            F = (1 / (4 * mp.pi)) * cE_I * MD_ref * (MD_ref / gam) ** (-mp.mpf(2) / (n + 4))
+            _, lam_act_ww, _, _, _ = mp_bulk_regime(n, MD_ref, 1 / gam, 1)
+            F = kap_mp * lam_act_ww
             max_add_err = max(max_add_err, abs(F - mh) / mh)
 
     # Check 2209.03305v2 p. 3 "11 orders of magnitude"
@@ -565,13 +650,81 @@ def compute_state():
     V_eff_sym = sp.simplify(lap / psi)
     assert sp.simplify(V_eff_sym - (sp.diff(a_fn, r_s, 2) / 2 + sp.diff(a_fn, r_s) ** 2 / 4 + sp.diff(a_fn, r_s) / r_s)) == 0
 
-    # 9. Verify K(zeta, X) exact K_X-cancellation identity
-    KX_s, KXX_s, g0_s, rho_s = sp.symbols("K_X K_XX g_0 rho", positive=True)
-    # For any K(zeta, X), Z_perp = K_X, (M_A_cov)^2 = K_X * g_0^2 * rho^2
+    # 9. Verify K(zeta, X) formal K_X-cancellation identity AND full normalized operator expansion
+    #    for K(zeta, X) = X - f(zeta) X^2 (including anisotropic Z_r and field-dependent vertices!)
+    KX_s, KXX_s, g0_s, rho_s, w_s = sp.symbols("K_X K_XX g_0 rho w", positive=True)
+    # Formal algebraic identity (a=0): defining Lambda_{B,perp} = sqrt(K_X) Lambda_s gives MA_cov / LB_perp = g0 rho / Lambda_s
+    # NOTE: Lambda_{B,perp} is NOT the universal perturbative cutoff of K(zeta, X) when f(zeta) != 1 or f'(zeta) != 0.
     Lam_B_perp = sp.sqrt(KX_s) * Ls_s
     MA_cov = sp.sqrt(KX_s) * g0_s * rho_s
     KX_ratio = sp.simplify(MA_cov / Lam_B_perp)
     assert not KX_ratio.has(KX_s) and sp.simplify(KX_ratio - g0_s * rho_s / Ls_s) == 0
+
+    # Symbolic expansion of K(zeta, X) = X - f(zeta) X^2 at Lambda_A = Lambda_s = 1
+    f0_s, f1_s, f2_s, f3_s, f4_s = sp.symbols("f0 f1 f2 f3 f4", real=True)
+    drk, drrk, ddrk2, A2k = sp.symbols("drk drrk ddrk2 A2k")
+    Xbar_k = -w_s**2 / 2
+    dX_k = -w_s * drrk + ddrk2 / 2 + g0_s**2 * (rho_s + drk) ** 2 * A2k / 2
+    dz_k = rho_s * drk + drk**2 / 2
+    f_exp_k = f0_s + f1_s * dz_k + f2_s * dz_k**2 / 2 + f3_s * dz_k**3 / 6 + f4_s * dz_k**4 / 24
+    Lk_exp = sp.expand((Xbar_k + dX_k) - f_exp_k * (Xbar_k + dX_k) ** 2)
+    # Verify quadratic kinetic normalization Z_perp and Z_r, covariant vector mass^2, and all key operator coefficients!
+    Zperp_k = sp.simplify(2 * Lk_exp.coeff(ddrk2, 1).subs({drk: 0, drrk: 0, A2k: 0}))
+    assert sp.simplify(Zperp_k - (1 + f0_s * w_s**2)) == 0
+    # ddrk2 = (d_t dr)^2 - (d_r dr)^2 - (d_perp dr)^2, so Z_r = Z_perp - 2 * coeff(drrk^2)
+    Zr_k = sp.simplify(Zperp_k - 2 * Lk_exp.coeff(drrk, 2).subs({drk: 0, ddrk2: 0, A2k: 0}))
+    assert sp.simplify(Zr_k - (1 + 3 * f0_s * w_s**2)) == 0
+    MA2_k = sp.simplify(2 * Lk_exp.coeff(A2k, 1).subs({drk: 0, drrk: 0, ddrk2: 0}))
+    assert sp.simplify(MA2_k - Zperp_k * g0_s**2 * rho_s**2) == 0
+    # Pure derivative normalized vertices (with drk -> drkZ / sqrt(KX_s))
+    assert sp.simplify(Lk_exp.coeff(ddrk2, 2).subs({drk: 0, drrk: 0, A2k: 0}) - (-f0_s / 4)) == 0
+    assert sp.simplify(Lk_exp.coeff(drrk, 1).coeff(ddrk2, 1).subs({drk: 0, A2k: 0}) - f0_s * w_s) == 0
+    # Pure 4-photon vertex and gauge-Higgs mixing vertices (exact combined f0, f1, f2, f3, f4!)
+    assert sp.simplify(Lk_exp.coeff(A2k, 2).subs({drk: 0, drrk: 0, ddrk2: 0}) - (-f0_s * g0_s**4 * rho_s**4 / 4)) == 0
+    assert sp.simplify(Lk_exp.coeff(ddrk2, 1).coeff(A2k, 1).subs({drk: 0, drrk: 0}) - (-f0_s * g0_s**2 * rho_s**2 / 2)) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 1).coeff(ddrk2, 1).coeff(A2k, 1).subs({drrk: 0})
+        - (-(f0_s + f1_s * rho_s**2 / 2) * g0_s**2 * rho_s)
+    ) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 2).coeff(ddrk2, 1).coeff(A2k, 1).subs({drrk: 0})
+        - (-(2 * f0_s + 5 * f1_s * rho_s**2 + f2_s * rho_s**4) * g0_s**2 / 4)
+    ) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 4).coeff(A2k, 2).subs({drrk: 0, ddrk2: 0, f1_s: 0, f2_s: 0, f3_s: 0, f4_s: 0})
+        - (-f0_s * g0_s**4 / 4)
+    ) == 0
+    # Field-dependent vertices (f0, f1, f2, f3, f4 combined!)
+    assert sp.simplify(Lk_exp.coeff(drk, 1).coeff(ddrk2, 1).subs({drrk: 0, A2k: 0}) - (f1_s * rho_s * w_s**2 / 2)) == 0
+    # Total coefficient of drk*(d_r drk)^2 combines -f1 rho w^2 with -1/2 f1 rho w^2 from ddrk2 -> -3/2 f1 rho w^2
+    assert sp.simplify(Lk_exp.coeff(drk, 1).coeff(drrk, 2).subs({ddrk2: 0, A2k: 0}) - (-f1_s * rho_s * w_s**2)) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 2).coeff(ddrk2, 1).subs({drrk: 0, A2k: 0}) - (w_s**2 * (f1_s + f2_s * rho_s**2) / 4)
+    ) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 1).coeff(A2k, 2).subs({drrk: 0, ddrk2: 0})
+        - (-(4 * f0_s + f1_s * rho_s**2) * g0_s**4 * rho_s**3 / 4)
+    ) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 1).coeff(drrk, 1).coeff(A2k, 1).subs({ddrk2: 0})
+        - ((2 * f0_s + f1_s * rho_s**2) * g0_s**2 * rho_s * w_s)
+    ) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 1).coeff(A2k, 1).subs({drrk: 0, ddrk2: 0})
+        - (g0_s**2 * rho_s * (1 + f0_s * w_s**2) + f1_s * g0_s**2 * rho_s**3 * w_s**2 / 2)
+    ) == 0
+    assert sp.simplify(Lk_exp.coeff(drk, 2).subs({drrk: 0, ddrk2: 0, A2k: 0}) - (-(f1_s + f2_s * rho_s**2) * w_s**4 / 8)) == 0
+    assert sp.simplify(
+        Lk_exp.coeff(drk, 4).subs({drrk: 0, ddrk2: 0, A2k: 0})
+        - (-(3 * f2_s + 6 * f3_s * rho_s**2 + f4_s * rho_s**4) * w_s**4 / 96)
+    ) == 0
+    # Verify exact radial Euler-Lagrange ODE for static L = -1/2 rho'^2 - 1/4 f(rho^2/2) rho'^4
+    f_sym_fn = sp.Function("f")
+    r_ode = sp.Symbol("r", positive=True)
+    rho_fn = sp.Function("rho")(r_ode)
+    L_stat = -sp.diff(rho_fn, r_ode) ** 2 / 2 - f_sym_fn(rho_fn**2 / 2) * sp.diff(rho_fn, r_ode) ** 4 / 4
+    dG_dr_sym = sp.simplify(sp.diff(L_stat, rho_fn))
+    assert sp.simplify(dG_dr_sym - (-sp.Rational(1, 4) * sp.diff(f_sym_fn(rho_fn**2 / 2), rho_fn) * sp.diff(rho_fn, r_ode) ** 4)) == 0
 
     # 10. 80-dps mpmath.iv certification for c_0, x_0, Ein peak, and C++ cross-check
     c0_iv = iv_c0()
@@ -658,17 +811,67 @@ def compute_state():
         )
         max_cl_err = max(max_cl_err, abs(I0 - vr) / max(vr, mp.mpf("1e-10")))
 
-    # Verify all 23 Ein2 operators decay inside the core: asymptotic check on max scaling exponents
-    # For a_p(zeta) = p Ein(zeta): g ~ rho^{-p}, a' ~ 2p/rho^2, d^k a/drho^k ~ rho^{-k}
-    # Check M_A_cov/LB ~ rho^{1-p}, g^4 rho^4 ~ rho^{4-4p}, M_imp/LB ~ rho^{-1}
+    # Check the 3 tested Ein2 background-controlled ratios decay with rbar for p > 1:
+    # (M_A_cov/LB ~ rbar^{1-p}, g^4 rbar^4 ~ rbar^{4-4p}, M_imp/LB ~ rbar^{-1} at large zeta).
+    # NOTE: Does NOT claim suppression of all 23 fluctuation vertices of Eqs. (B.11)-(B.12)
+    # or of the opposite-sign/zero-crossing branch rbar(x) = v - R_V Lambda_*^2 I(x).
     p_sym = sp.Symbol("p", positive=True)
     assert sp.simplify((1 - p_sym).subs(p_sym, 2)) == -1
     assert sp.simplify((4 - 4 * p_sym).subs(p_sym, 2)) == -4
 
-    # Check K-chameleon ODE summary outcomes
+    # Check K-chameleon ODE summary outcomes and cross-check ALL normalized operator scales in 80-dps mpmath
     ode_map = {r["model"]: r for r in cl_json["k_chameleon_ode"]}
     assert ode_map["f_const_1"]["blew_up"] is False
     assert rel_err(ode_map["f_const_1"]["G_hat_last"], 1.0) < mp.mpf("1e-12")
+    max_zeta_exp_ode = float(ode_map["f_exp_zeta_small"]["max_zeta"])
+    assert max_zeta_exp_ode < 200.0, "f_exp_zeta_small hit overflow clamp!"
+    k_ode_all_MA_gt_Lam_der4 = True
+    k_ode_all_lam4A_gt_16pi2 = True
+    for r in cl_json["k_chameleon_ode"]:
+        lbl = r["model"]
+        rho_o = mp.mpf(str(r["rho_over_L_last"]))
+        w_o = mp.mpf(str(r["w_last"]))
+        z_o = rho_o**2 / 2
+        if lbl == "f_const_1":
+            fv, f1, f2 = mp.mpf(1), mp.mpf(0), mp.mpf(0)
+        elif lbl == "f_1_plus_zeta":
+            fv, f1, f2 = 1 + z_o, mp.mpf(1), mp.mpf(0)
+        elif lbl == "f_1_plus_zeta_sq":
+            fv, f1, f2 = (1 + z_o) ** 2, 2 * (1 + z_o), mp.mpf(2)
+        elif lbl == "f_exp_zeta_small":
+            fv = f1 = f2 = mp.exp(z_o)
+        elif lbl == "f_decreasing_inv":
+            fv, f1, f2 = 1 / (1 + z_o), -1 / (1 + z_o) ** 2, 2 / (1 + z_o) ** 3
+        else:
+            raise AssertionError(f"Unknown ODE model {lbl}")
+        KX_o = 1 + fv * w_o**2
+        Zr_o = 1 + 3 * fv * w_o**2
+        cs_r_o = mp.sqrt(Zr_o / KX_o)
+        MA_o = mp.sqrt(KX_o) * g0_mp * rho_o
+        Lder4_o = mp.sqrt(KX_o) / fv ** mp.mpf("0.25")
+        Lmix6_o = mp.sqrt(2 * KX_o / (fv * g0_mp**2 * rho_o**2))
+        lam4A_o = fv * g0_mp**4 * rho_o**4 / 4
+        m2_o = (f1 + f2 * rho_o**2) * (w_o**4 / 4) / KX_o
+        max_cl_err = max(
+            max_cl_err,
+            rel_err(r["KX_last"], KX_o),
+            rel_err(r["Zr_last"], Zr_o),
+            rel_err(r["cs_r_last"], cs_r_o),
+            rel_err(r["MA_cov_last"], MA_o),
+            rel_err(r["Lam_der4_last"], Lder4_o),
+            rel_err(r["Lam_mix6_last"], Lmix6_o),
+            rel_err(r["lam_4A_last"], lam4A_o),
+            rel_err(r["m2_rho_eff_last"], m2_o),
+            rel_err(r["MA_cov_over_Lam_der4_last"], MA_o / Lder4_o),
+        )
+        Lfd4A_o = 1 / (abs(4 * fv + f1 * rho_o**2) * g0_mp**4 * rho_o**3 / (4 * mp.sqrt(KX_o)))
+        max_cl_err = max(max_cl_err, rel_err(r["Lam_fd_4A_last"], Lfd4A_o))
+        LfdA2dr_o = 1 / (abs(2 * fv + f1 * rho_o**2) * g0_mp**2 * rho_o * w_o / KX_o)
+        max_cl_err = max(max_cl_err, rel_err(r["Lam_fd_A2dr_d5_last"], LfdA2dr_o))
+        if not (MA_o / Lder4_o > 1):
+            k_ode_all_MA_gt_Lam_der4 = False
+        if not (lam4A_o > (4 * mp.pi) ** 2):
+            k_ode_all_lam4A_gt_16pi2 = False
 
     # ------------------------------------------------------------------
     # THEOREM 4: WGC + Barbieri-Giudice exact algebra & cross-check
@@ -729,13 +932,20 @@ def compute_state():
     # Second derivative positive for 0 < c < 1
     assert sp.simplify(sp.diff(D_constr, xi_s, 2).subs(xi_s, xi_opt_expr).subs(cl_s, sp.Rational(1, 100))) > 0
 
-    # Cross-check slurm_wgc_bg.json
+    # Cross-check slurm_wgc_bg.json: electric WGC for unit-charge Dirac nu requires m_nu <= g_{B-L} M_Pl <=> g_{B-L} >= m_nu / M_Pl
+    # (dropping the O(1) sqrt(2) factor); magnetic WGC cutoff estimate Lambda_mag <= g_{B-L} M_Pl is conditional on an
+    # unbroken long-range U(1)_{B-L} force and the conjectured magnetic bound.
     max_wgc_err = mp.mpf(0)
+    m_nu_010_GeV = mp.mpf("0.1e-9")
+    g_min_010_mp = m_nu_010_GeV / M_PL_RED
     max_wgc_err = max(
         max_wgc_err,
-        rel_err(wgc_json["u1_BL_bounds"]["g_min_mNu_0p10eV_Mred"], mp.mpf("0.1e-9") / M_PL_RED),
+        rel_err(wgc_json["u1_BL_bounds"]["g_min_mNu_0p10eV_Mred"], g_min_010_mp),
         rel_err(wgc_json["u1_BL_bounds"]["Lambda_mag_max_Mred_GeV"], mp.mpf("1e-24") * M_PL_RED),
+        rel_err(wgc_json["u1_BL_bounds"]["g_MPl_at_mNu_0p10eV_GeV"], m_nu_010_GeV),
     )
+    bl_ewgc_satisfied_at_gmax = bool(m_nu_010_GeV <= mp.mpf(str(wgc_json["u1_BL_bounds"]["g_max_EotWash"])) * M_PL_RED)
+    assert bl_ewgc_satisfied_at_gmax is True
     for row in wgc_json["fermionic_constrained_opt"]:
         c = mp.mpf(str(row["c_loop"]))
         sc = mp.sqrt(c)
@@ -772,7 +982,7 @@ def compute_state():
                 "b12_exact": bool(b12_exact_ok),
             },
             "2611.30764v1_ein_counterexample_suppressed": {
-                "suppressed_in_core": bool(ein2_all_suppressed_core),
+                "suppressed_3_tested_ratios_pos_branch": bool(ein2_all_suppressed_core),
                 "linear_fails_in_core": bool(lin_fails_core),
             },
             "2209.03305v2_eq_6_refuted_at_MD_1e9": {
@@ -810,6 +1020,10 @@ def compute_state():
         "brane_dichotomy_holds": brane_dichotomy_holds,
         "bulk_gt_2TeV_all_n1_6": bulk_gt_2TeV_all_n1_6,
         "n1_bulk_Rinv_GeV": float(n1_bulk_Rinv_GeV),
+        "nat_I_adm_map": nat_I_adm_map,
+        "nat_IIa_adm_map": nat_IIa_adm_map,
+        "lin_fp_1e9_adm_reg": lin_fp_1e9_adm_reg,
+        "bb_MPl_adm_reg": bb_MPl_adm_reg,
         "kp_ratio_lin": float(kp_ratio_lin),
         "kp_ratio_sq": float(kp_ratio_sq),
         "ehat_higgs_n2_GeV": float(ehat_higgs_mp),
@@ -824,6 +1038,10 @@ def compute_state():
         "ein_peak_iv_width": ein_peak_iv_width,
         "ein2_all_suppressed_core": ein2_all_suppressed_core,
         "lin_fails_core": lin_fails_core,
+        "max_zeta_exp_ode": max_zeta_exp_ode,
+        "k_ode_all_MA_gt_Lam_der4": k_ode_all_MA_gt_Lam_der4,
+        "k_ode_all_lam4A_gt_16pi2": k_ode_all_lam4A_gt_16pi2,
+        "bl_ewgc_satisfied_at_gmax": bl_ewgc_satisfied_at_gmax,
         "D_opt_c_1e_2": float(1 + 2 * mp.sqrt(mp.mpf("0.01")) / (1 + mp.mpf("0.01"))),
         "D_opt_c_1e_4": float(1 + 2 * mp.sqrt(mp.mpf("1e-4")) / (1 + mp.mpf("1e-4"))),
         "add_json": add_json,
@@ -865,12 +1083,25 @@ def validate_state(st):
     assert abs(rows_add[2]["gamma_ww_asymp"] - 1.0) < 1e-15, "n=2 WW/ZZ stability exponent must be 1"
     assert abs(rows_add[0]["gamma_ww_asymp"] - 1.5) < 1e-15, "n=0 WW/ZZ stability exponent must be 1.5"
     assert rows_add[1]["M_D_nat_I_g1_GeV"] > 1e6 and rows_add[2]["M_D_nat_I_g1_GeV"] > 1e5
+    # Rev-1 compactification admissibility invariants (inferred scales & fixed points using own lifetimes)
+    assert st["nat_I_adm_map"] == {1: True, 2: True, 3: True, 4: False, 5: False, 6: False}, "M_D_nat_I admissibility wrong"
+    assert st["nat_IIa_adm_map"] == {1: False, 2: False, 3: False, 4: True, 5: True, 6: True}, "M_D_nat_IIa admissibility wrong"
+    assert st["lin_fp_1e9_adm_reg"] == {1: "I", 2: "I", 3: "IIa", 4: "IIa", 5: "IIa", 6: "IIa"}, "PDG 1e9 linear FP regime wrong"
+    assert st["bb_MPl_adm_reg"] == {1: "IIb", 2: "IIb", 3: "IIb", 4: "IIb", 5: "IIb", 6: "IIb"}, "bb M_Pl FP regime wrong"
+    assert abs(rows_add[4]["M_D_nat_IIa_g1_GeV"] - 65411.36) < 1.0, "n=4 Regime IIa scale mismatch"
+    assert abs(rows_add[5]["M_D_nat_IIa_g1_GeV"] - 39639.81) < 1.0, "n=5 Regime IIa scale mismatch"
+    assert abs(rows_add[6]["M_D_nat_IIa_g1_GeV"] - 27389.03) < 1.0, "n=6 Regime IIa scale mismatch"
     ode_map = {r["model"]: r for r in st["cl_json"]["k_chameleon_ode"]}
     assert ode_map["f_const_1"]["blew_up"] is False
+    assert st["max_zeta_exp_ode"] < 200.0, "f_exp_zeta_small hit clamp"
+    assert st["k_ode_all_MA_gt_Lam_der4"] is True, "K-chameleon normalized MA_cov > Lam_der4 failed"
+    assert st["k_ode_all_lam4A_gt_16pi2"] is True, "K-chameleon lam_4A > (4pi)^2 failed"
     assert st["audit"]["checked_by_calculation"]["2611.30764v1_eq_B10_missing_quarter"]["defect_detected"] is True
     assert st["audit"]["checked_by_calculation"]["2611.30764v1_eq_3_39_exponent_factor_2"]["defect_detected"] is True
-    # Check WGC B-L upper bound
+    # Check WGC B-L electric direction and conditional upper bound
+    assert st["bl_ewgc_satisfied_at_gmax"] is True, "Electric WGC m_nu <= g_{B-L} M_Pl violated at g_max"
     assert st["wgc_json"]["u1_BL_bounds"]["Lambda_mag_max_Mred_GeV"] < 1e-5
+    assert st["wgc_json"]["u1_BL_bounds"]["g_min_mNu_0p10eV_Mred"] < st["wgc_json"]["u1_BL_bounds"]["g_max_EotWash"]
     # Check fermionic Euler sum encoded in JSON
     for row in st["wgc_json"]["fermionic_constrained_opt"]:
         assert abs((-row["Delta_mN"] + row["Delta_mL"] + row["Delta_mc1"]) - 2.0) < 1e-12
@@ -882,7 +1113,7 @@ def validate_state(st):
 
 
 def run_tamper_tests(base_state):
-    """24 independent tamper mutations — every single one MUST raise AssertionError."""
+    """30 independent tamper mutations — every single one MUST raise AssertionError."""
     def mut_add_err(s): s["max_add_err"] = 1e-9
     def mut_dos_err(s): s["max_dos_err"] = 1e-7
     def mut_cl_err(s): s["max_cl_err"] = 1e-8
@@ -907,6 +1138,12 @@ def run_tamper_tests(base_state):
     def mut_wgc_opt(s): s["D_opt_c_1e_2"] = 1.0
     def mut_euler(s): s["wgc_json"]["fermionic_constrained_opt"][0]["Delta_mc1"] += 0.1
     def mut_bl_mag(s): s["wgc_json"]["u1_BL_bounds"]["Lambda_mag_max_Mred_GeV"] = 246.0
+    def mut_nat_I_n4(s): s["nat_I_adm_map"][4] = True
+    def mut_nat_IIa_n4(s): s["nat_IIa_adm_map"][4] = False
+    def mut_lin_fp_n3(s): s["lin_fp_1e9_adm_reg"][3] = "I"
+    def mut_bb_mpl_n2(s): s["bb_MPl_adm_reg"][2] = "I"
+    def mut_k_der4(s): s["k_ode_all_MA_gt_Lam_der4"] = False
+    def mut_bl_ewgc(s): s["bl_ewgc_satisfied_at_gmax"] = False
 
     mutators = [
         ("add_err_inflation", mut_add_err),
@@ -933,6 +1170,12 @@ def run_tamper_tests(base_state):
         ("wgc_opt_zero_tuning", mut_wgc_opt),
         ("wgc_euler_sum_break", mut_euler),
         ("u1_BL_mag_above_EW", mut_bl_mag),
+        ("nat_I_n4_false_admissible", mut_nat_I_n4),
+        ("nat_IIa_n4_false_inadmissible", mut_nat_IIa_n4),
+        ("lin_fp_1e9_n3_wrong_regime_I", mut_lin_fp_n3),
+        ("bb_MPl_n2_wrong_regime_I", mut_bb_mpl_n2),
+        ("k_ode_MA_gt_Lam_der4_flip", mut_k_der4),
+        ("bl_ewgc_direction_flip", mut_bl_ewgc),
     ]
     rejected = 0
     for name, fn in mutators:
@@ -976,6 +1219,11 @@ def main():
         "thm1_n2_gamma_ww": f"{rows_add[2]['gamma_ww_asymp']:.1f}",
         "thm1_n6_Lam_bulk_IIa_1e9": f"{rows_add[6]['Lambda_bulk_IIa_g1_1e9']:.6e}",
         "thm1_n6_MD_nat_I_GeV": f"{rows_add[6]['M_D_nat_I_g1_GeV']:.6e}",
+        "thm1_n4_MD_nat_IIa_TeV": f"{rows_add[4]['M_D_nat_IIa_g1_GeV'] / 1000.0:.2f}",
+        "thm1_n5_MD_nat_IIa_TeV": f"{rows_add[5]['M_D_nat_IIa_g1_GeV'] / 1000.0:.2f}",
+        "thm1_n6_MD_nat_IIa_TeV": f"{rows_add[6]['M_D_nat_IIa_g1_GeV'] / 1000.0:.2f}",
+        "thm1_lin_fp_1e9_n3_6_regime": "IIa",
+        "thm1_bb_MPl_fp_n1_6_regime": "IIb",
         "thm1_max_rel_err": f"{st['max_add_err']:.3e}",
         "thm2_ehat_higgs_n2_GeV": f"{st['ehat_higgs_n2_GeV']:.6e}",
         "thm2_M_S_decouple_v2_n2_GeV": f"{st['dos_json']['M_S_decouple_v2_n2_GeV']:.6e}",
@@ -992,17 +1240,20 @@ def main():
         "thm3_eq_B11_B12_terms": str(st["b11_term_count"]),
         "thm3_lin_fails_core": str(st["lin_fails_core"]).lower(),
         "thm3_max_rel_err": f"{st['max_cl_err']:.3e}",
+        "thm3_max_zeta_exp_ode": f"{st['max_zeta_exp_ode']:.3f}",
+        "thm3_k_ode_all_MA_gt_Lam_der4": str(st["k_ode_all_MA_gt_Lam_der4"]).lower(),
         "thm3_ode_1pzeta_blew_up": str(ode_map["f_1_plus_zeta"]["blew_up"]).lower(),
         "thm3_ode_dec_blew_up": str(ode_map["f_decreasing_inv"]["blew_up"]).lower(),
         "thm3_x0_vr_1e_3": f"{st['cl_json']['zero_crossings'][3]['x0']:.8f}",
         "thm4_BL_Lambda_mag_max_GeV": f"{st['wgc_json']['u1_BL_bounds']['Lambda_mag_max_Mred_GeV']:.6e}",
+        "thm4_BL_ewgc_direction": "m_nu <= g_{B-L} M_Pl",
         "thm4_D_opt_c_1e_2": f"{st['D_opt_c_1e_2']:.8f}",
         "thm4_D_opt_c_1e_4": f"{st['D_opt_c_1e_4']:.8f}",
         "thm4_max_rel_err": f"{st['max_wgc_err']:.3e}",
     }
 
     lines = [
-        "PC-1986 VERIFICATION REPORT (partial result)",
+        "PC-1986 VERIFICATION REPORT (partial result, rev-1)",
         "Engine: SymPy + mpmath.iv (80 dps) + independent C++17 JSON cross-check",
         f"Theorem 1 (ADD-CKN & Higgs-width FP): max_rel_err={st['max_add_err']:.3e}, "
         f"brane_dichotomy={st['brane_dichotomy_holds']}, bulk_gt_2TeV_n1_6={st['bulk_gt_2TeV_all_n1_6']}",
@@ -1012,8 +1263,11 @@ def main():
         f"  n=2 (M_D=1e9 GeV): regime_brane={rows_add[2]['regime_brane_1e9']}, "
         f"Lambda_brane={rows_add[2]['Lambda_brane_actual_g1_1e9']:.6e} GeV, "
         f"Lambda_bulk_IIa={rows_add[2]['Lambda_bulk_IIa_g1_1e9']:.6e} GeV, M_D_nat_I={rows_add[2]['M_D_nat_I_g1_GeV']:.6e} GeV",
+        f"  n=4,5,6 Regime IIa admissible M_D_nat: {rows_add[4]['M_D_nat_IIa_g1_GeV']/1000:.2f}, "
+        f"{rows_add[5]['M_D_nat_IIa_g1_GeV']/1000:.2f}, {rows_add[6]['M_D_nat_IIa_g1_GeV']/1000:.2f} TeV "
+        f"(linear FP 1e9: n=1-2 I, n=3-6 IIa; bb M_Pl FP: n=1-6 IIb/4D)",
         f"  n=6 (M_D=1e9 GeV): Lambda_bulk_IIa={rows_add[6]['Lambda_bulk_IIa_g1_1e9']:.6e} GeV, "
-        f"M_D_nat_I={rows_add[6]['M_D_nat_I_g1_GeV']:.6e} GeV",
+        f"M_D_nat_I(formal)={rows_add[6]['M_D_nat_I_g1_GeV']:.6e} GeV",
         f"Theorem 2 (Heavy threshold & depleted DOS): max_rel_err={st['max_dos_err']:.3e}, "
         f"ehat_Higgs={st['ehat_higgs_n2_GeV']:.6e} GeV, M_S_decouple_v2={st['dos_json']['M_S_decouple_v2_n2_GeV']:.6e} GeV, "
         f"Veltman(m_t)={st['veltman_mt']:.6f}",
@@ -1021,12 +1275,12 @@ def main():
         f"  c_0={st['c0_exact']} (mpmath.iv width={st['c0_iv_width']:.3e}), x0(v/(R_V L^2)=1e-3)={st['cl_json']['zero_crossings'][3]['x0']:.8f}",
         f"  2611.30764v1 Eq.(B.10) c4 ratio printed/exact={st['b10_ratio']}, Eq.(3.39) exp ratio printed/exact={st['eq339_exp_ratio']}, "
         f"Eq.(B.11)-(B.12) terms={st['b11_term_count']}/23 exact",
-        f"  Ein2 counterexample: zeta_*={st['ein_zeta_star']:.10f}, peak={st['ein_peak_factor']:.8f}, "
-        f"core_suppressed={st['ein2_all_suppressed_core']}, linear_fails={st['lin_fails_core']}",
-        f"  K(zeta,X)=X-f(zeta)X^2 ODEs: const blew_up={ode_map['f_const_1']['blew_up']}, "
-        f"1+z blew_up={ode_map['f_1_plus_zeta']['blew_up']}, 1/(1+z) blew_up={ode_map['f_decreasing_inv']['blew_up']}",
+        f"  Ein2 (3 tested ratios, pos-rbar branch): zeta_*={st['ein_zeta_star']:.10f}, peak={st['ein_peak_factor']:.8f}, "
+        f"suppressed={st['ein2_all_suppressed_core']}, linear_fails={st['lin_fails_core']}",
+        f"  K(zeta,X)=X-f(zeta)X^2 ODEs (norm ops, benchmark): all_MA_gt_Lam_der4={st['k_ode_all_MA_gt_Lam_der4']}, "
+        f"all_lam4A_gt_16pi2={st['k_ode_all_lam4A_gt_16pi2']}, max_zeta_exp={st['max_zeta_exp_ode']:.3f}",
         f"Theorem 4 (WGC & Barbieri-Giudice): max_rel_err={st['max_wgc_err']:.3e}, "
-        f"B-L Lambda_mag_max={st['wgc_json']['u1_BL_bounds']['Lambda_mag_max_Mred_GeV']:.6e} GeV, "
+        f"eWGC(B-L): m_nu<=g_{{B-L}}M_Pl, cond_Lambda_mag_max={st['wgc_json']['u1_BL_bounds']['Lambda_mag_max_Mred_GeV']:.6e} GeV, "
         f"D_opt(c=1e-2)={st['D_opt_c_1e_2']:.8f}, D_opt(c=1e-4)={st['D_opt_c_1e_4']:.8f}",
         f"TAMPER_TESTS_REJECTED={rejected}/{total_tampers}",
         "SUMMARY_JSON " + json.dumps(summary, sort_keys=True),

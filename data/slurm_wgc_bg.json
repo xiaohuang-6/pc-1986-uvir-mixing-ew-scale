@@ -6,7 +6,7 @@
     "g_max_EotWash": 9.9999999999999992e-25,
     "Lambda_mag_max_Mred_GeV": 2.4353631954614187e-06,
     "Lambda_mag_max_Mfull_GeV": 1.2208901286000001e-05,
-    "Lambda_mag_min_0p1eV_GeV": 1e-10
+    "g_MPl_at_mNu_0p10eV_GeV": 1e-10
   },
   "fermionic_constrained_opt": [
     {"c_loop": 9.9999999999999995e-07, "interior": true, "xi_opt": 0.0009980019980019982, "eta_opt": 998.00199800199823, "Delta_mN": 0.00099899900100099918, "Delta_mL": 0.99899900100099903, "Delta_mc1": 1.0019999980000021, "Delta_mc1_grid": 1.0020000059448881, "xi_grid": 0.0010008190001799999, "yv_over_mc1": 44.676727543811538, "quad_lb_4_mc1_over_yv_sq": 0.0020039979920020118},
