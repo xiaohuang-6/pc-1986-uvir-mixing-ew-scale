@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -192,6 +193,7 @@ struct BulkRegimeInfo {
     double R_inv;
     double L_over_R;
     double lam_IIa_times_R;
+    double lam_4d_times_R;
     double lam_act_over_MD;
     bool near_crossover;
 };
@@ -206,6 +208,7 @@ BulkRegimeInfo eval_bulk_regime(int n, double M_D, double L_ir, double g_star, b
         info.R_inv = 0.0;
         info.L_over_R = 0.0;
         info.lam_IIa_times_R = 0.0;
+        info.lam_4d_times_R = 0.0;
         info.lam_act_over_MD = lam4d / M_PL_RED;
         info.near_crossover = false;
         return info;
@@ -218,6 +221,7 @@ BulkRegimeInfo eval_bulk_regime(int n, double M_D, double L_ir, double g_star, b
     info.R_inv = R_inv;
     info.L_over_R = L_ir / R;
     info.lam_IIa_times_R = lam2a * R;
+    info.lam_4d_times_R = lam4d * R;
     if (L_ir < R) {
         info.regime = "I";
         info.lam_act = lam1;
@@ -226,13 +230,83 @@ BulkRegimeInfo eval_bulk_regime(int n, double M_D, double L_ir, double g_star, b
         info.regime = "IIa";
         info.lam_act = lam2a;
         info.near_crossover = (info.L_over_R < 10.0) || (info.lam_IIa_times_R < 10.0);
-    } else {
+    } else if (lam4d <= R_inv) {
+        // Valid 4D Regime IIb: returned 4D cutoff is <= first KK mass m_{KK,1} = 1/R
         info.regime = "IIb";
         info.lam_act = lam4d;
-        info.near_crossover = (info.lam_IIa_times_R > 0.1);
+        info.near_crossover = (info.lam_4d_times_R > 0.1);
+    } else {
+        // Unresolved crossover gap: Lambda_IIa <= R^{-1} < Lambda_4D.
+        // Withdraw the inconsistent 4D value rather than returning a cutoff above m_{KK,1}.
+        info.regime = "crossover_unresolved";
+        info.lam_act = std::numeric_limits<double>::quiet_NaN();
+        info.near_crossover = true;
     }
-    info.lam_act_over_MD = info.lam_act / M_D;
+    info.lam_act_over_MD = std::isfinite(info.lam_act) ? (info.lam_act / M_D) : std::numeric_limits<double>::quiet_NaN();
     return info;
+}
+
+std::vector<uint64_t> count_lattice_sq(int n, int m_max) {
+    std::vector<uint64_t> dp(m_max + 1, 0), ndp(m_max + 1, 0);
+    dp[0] = 1;
+    int r_max = static_cast<int>(std::sqrt(static_cast<double>(m_max)));
+    for (int dim = 0; dim < n; ++dim) {
+        std::fill(ndp.begin(), ndp.end(), 0);
+        for (int s = 0; s <= m_max; ++s) {
+            if (dp[s] == 0) continue;
+            uint64_t c = dp[s];
+            ndp[s] += c;
+            for (int j = 1; j <= r_max; ++j) {
+                int s2 = s + j * j;
+                if (s2 > m_max) break;
+                ndp[s2] += 2 * c;
+            }
+        }
+        dp.swap(ndp);
+    }
+    return dp;
+}
+
+double bose_kk_shell(double a) {
+    // int_0^inf x^2 sqrt(x^2+a^2) / (exp(sqrt(x^2+a^2)) - 1) dx
+    // With u = sqrt(x^2+a^2) - a = t^2 (smooth C^inf integrand at t=0):
+    if (a == 0.0) return std::pow(PI, 4) / 15.0;
+    if (a > 50.0) return 0.0;
+    double tmax = std::sqrt(std::max(1.0, 50.0 - a));
+    auto f = [a](double t) {
+        double u = t * t;
+        double e = u + a;
+        if (e > 700.0) return 0.0;
+        double denom = (e > 40.0) ? std::exp(e) : std::expm1(e);
+        return 2.0 * u * std::sqrt(u + 2.0 * a) * e * e / denom;
+    };
+    return gl_integrate(f, 0.0, tmax, 8, 16);
+}
+
+double solve_discrete_kk_T(int n, double M_D, double L_ir, double g_star, int m_max) {
+    // Exact thermal T^n bosonic KK sum: rho_KK(T) = (g_star T^4 / (2 pi^2)) * sum_{l in Z^n} I(|l|/(TR))
+    // Solve g_star rho_KK(T) = 4 pi M_Pl_red^2 / L_ir^2 (i.e. r_{S,4}(E_KK) = L_ir).
+    std::vector<uint64_t> deg = count_lattice_sq(n, m_max);
+    double R = add_radius(n, M_D);
+    double rhs = 4.0 * PI * M_PL_RED * M_PL_RED / (L_ir * L_ir);
+    auto log_res = [&](double y) {
+        double T = y / R;
+        double s = 0.0;
+        for (int m = 0; m <= m_max; ++m) {
+            if (deg[m] == 0) continue;
+            double a = std::sqrt(static_cast<double>(m)) / y;
+            if (a > 50.0) break;
+            s += static_cast<double>(deg[m]) * bose_kk_shell(a);
+        }
+        double rho = g_star * std::pow(T, 4) / (2.0 * PI * PI) * s;
+        return std::log(rho / rhs);
+    };
+    double lo = 0.05, hi = 20.0;
+    for (int it = 0; it < 80; ++it) {
+        double mid = 0.5 * (lo + hi);
+        if (log_res(mid) < 0.0) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi) / R;
 }
 
 struct ScaleAdmissibility {
@@ -544,29 +618,45 @@ void write_add_ckn(const std::string& path) {
 
         // Numerical root of mH - kappa_loop * Lambda_bulk_actual(M_D_ref, 1/higgs_width(mH, true)) = 0
         // (piecewise admissible across I / IIa / IIb using each mH's own lifetime L(mH) = 1/Gamma_H(mH)!)
+        // Points falling in crossover_unresolved (Lambda_IIa <= R^{-1} < Lambda_4D) are skipped & flagged.
         double mH_fp_ww = std::numeric_limits<double>::quiet_NaN();
         double deriv_fp_ww = std::numeric_limits<double>::quiet_NaN();
         std::string reg_fp_ww = "none";
+        bool ww_saw_unresolved = false;
         auto f_res = [&](double lm) {
             double mh = std::exp(lm);
             double gam = higgs_width(mh, true);
             BulkRegimeInfo b = eval_bulk_regime(n, M_D_ref, 1.0 / gam, 1.0, false);
+            if (!std::isfinite(b.lam_act)) return std::numeric_limits<double>::quiet_NaN();
             double F = kappa_loop * b.lam_act;
             return std::log(F) - lm;
         };
         double prev_lm = std::log(165.0);
         double prev_v = f_res(prev_lm);
-        double ww_min_res = prev_v, ww_max_res = prev_v;
+        double ww_min_res = std::numeric_limits<double>::infinity();
+        double ww_max_res = -std::numeric_limits<double>::infinity();
+        if (std::isfinite(prev_v)) {
+            ww_min_res = ww_max_res = prev_v;
+        } else {
+            ww_saw_unresolved = true;
+        }
         for (int i = 1; i <= 2000; ++i) {
             double lm = std::log(165.0) + i * (std::log(1e12) - std::log(165.0)) / 2000.0;
             double v = f_res(lm);
+            if (!std::isfinite(v)) {
+                ww_saw_unresolved = true;
+                prev_lm = lm;
+                prev_v = v;
+                continue;
+            }
             ww_min_res = std::min(ww_min_res, v);
             ww_max_res = std::max(ww_max_res, v);
-            if (prev_v * v < 0.0) {
+            if (std::isfinite(prev_v) && prev_v * v < 0.0) {
                 double lo = prev_lm, hi = lm, vlo = prev_v;
                 for (int it = 0; it < 100; ++it) {
                     double mid = 0.5 * (lo + hi);
                     double vm = f_res(mid);
+                    if (!std::isfinite(vm)) break;
                     if (vlo * vm <= 0.0) {
                         hi = mid;
                     } else {
@@ -588,9 +678,14 @@ void write_add_ckn(const std::string& path) {
         // Fixed-point check at M_D = 1e9 for fixed_v=false using the ADMISSIBLE branch
         const FixedPointInfo& fp_pdg_adm = fp_pdg_1e9_I.admissible ? fp_pdg_1e9_I :
                                            (fp_pdg_1e9_IIa.admissible ? fp_pdg_1e9_IIa : fp_pdg_1e9_IIb);
-        double rel_err_fp_lin = std::abs(
-            fp_pdg_adm.mH_star - kappa_loop * eval_bulk_regime(n, M_D_ref, fp_pdg_adm.L_star, 1.0, false).lam_act) / fp_pdg_adm.mH_star;
+        double lam_chk = eval_bulk_regime(n, M_D_ref, fp_pdg_adm.L_star, 1.0, false).lam_act;
+        double rel_err_fp_lin = (fp_pdg_adm.admissible && std::isfinite(lam_chk))
+            ? std::abs(fp_pdg_adm.mH_star - kappa_loop * lam_chk) / fp_pdg_adm.mH_star
+            : std::numeric_limits<double>::quiet_NaN();
         (void)Lam_S_bulk_act_g1;
+        // Discrete T^6 KK tower thermal sum solution for n=6, M_D=1e9 GeV (both g*=1 and g*=SM)
+        double Lam_disc_kk_g1 = (n == 6) ? solve_discrete_kk_T(6, M_D_ref, L_pdg, 1.0, 1200) : std::numeric_limits<double>::quiet_NaN();
+        double Lam_disc_kk_gSM = (n == 6) ? solve_discrete_kk_T(6, M_D_ref, L_pdg, G_STAR_SM, 1200) : std::numeric_limits<double>::quiet_NaN();
 
         out << "    {\n";
         out << "      \"n\": " << n << ",\n";
@@ -609,9 +704,14 @@ void write_add_ckn(const std::string& path) {
         out << "      \"regime_bulk_gSM_1e9\": \"" << bi_1e9_sm.regime << "\",\n";
         out << "      \"L_over_R_1e9\": " << json_num(bi_1e9.L_over_R) << ",\n";
         out << "      \"Lam_bulk_act_times_R_1e9\": " << json_num(bi_1e9.lam_act * bi_1e9.R) << ",\n";
+        out << "      \"Lam_bulk_4d_times_R_g1_1e9\": " << json_num(bi_1e9.lam_4d_times_R) << ",\n";
+        out << "      \"Lam_bulk_4d_times_R_gSM_1e9\": " << json_num(bi_1e9_sm.lam_4d_times_R) << ",\n";
         out << "      \"Lam_bulk_act_over_MD_1e9\": " << json_num(bi_1e9.lam_act_over_MD) << ",\n";
         out << "      \"near_crossover_1e9\": " << (bi_1e9.near_crossover ? "true" : "false") << ",\n";
         out << "      \"Lambda_bulk_actual_gSM_1e9\": " << json_num(bi_1e9_sm.lam_act) << ",\n";
+        out << "      \"Lambda_bulk_disc_KK_g1_1e9\": " << json_num(Lam_disc_kk_g1) << ",\n";
+        out << "      \"Lambda_bulk_disc_KK_gSM_1e9\": " << json_num(Lam_disc_kk_gSM) << ",\n";
+        out << "      \"disc_KK_times_R_gSM_1e9\": " << json_num((n == 6) ? Lam_disc_kk_gSM * R_1e9 : std::numeric_limits<double>::quiet_NaN()) << ",\n";
         out << "      \"regime_brane_1e9\": \"" << regime_brane << "\",\n";
         out << "      \"Lambda_bulk_I_g1_1e9\": " << json_num(Lam_bulk_I_g1) << ",\n";
         out << "      \"Lambda_bulk_IIa_g1_1e9\": " << json_num(Lam_bulk_IIa_g1) << ",\n";
@@ -659,7 +759,8 @@ void write_add_ckn(const std::string& path) {
         out << "      \"regime_fp_ww_fixed_v_1e9\": \"" << reg_fp_ww << "\",\n";
         out << "      \"deriv_fp_ww_fixed_v_1e9\": " << json_num(deriv_fp_ww) << ",\n";
         out << "      \"ww_fixed_v_min_log_res\": " << json_num(ww_min_res) << ",\n";
-        out << "      \"ww_fixed_v_max_log_res\": " << json_num(ww_max_res) << "\n";
+        out << "      \"ww_fixed_v_max_log_res\": " << json_num(ww_max_res) << ",\n";
+        out << "      \"ww_saw_crossover_unresolved\": " << (ww_saw_unresolved ? "true" : "false") << "\n";
         out << "    }" << (n < 6 ? "," : "") << "\n";
     }
     out << "  ]\n";
@@ -785,6 +886,11 @@ void write_threshold_dos(const std::string& path) {
     out << "  \"ehat_higgs_n2_GeV\": " << json_num(ehat_higgs) << ",\n";
     out << "  \"delta_mH2_real_scalar_coeff_n2_GeV2\": " << json_num(0.75 / (8.0 * PI * PI) * ehat_higgs * ehat_higgs) << ",\n";
     out << "  \"M_S_decouple_v2_n2_GeV\": " << json_num((2.0 / (24.0 * PI * PI)) * std::pow(ehat_higgs, 3) / (V_EW * V_EW)) << ",\n";
+    // Single-particle-energy-weighted (arXiv:2107.03530v1 Eq. (33) with epsilon = sqrt(k^2 + M_S^2), unrestricted omega_E):
+    // For n=2 and ehat << M_S << M_Pl: Delta m_H^2 / k_S = (1/(60 pi^2)) * ehat^6 / M_S^4!
+    double ms_ew_v2 = std::pow(std::pow(ehat_higgs, 6.0) / (60.0 * PI * PI * V_EW * V_EW), 0.25);
+    out << "  \"M_S_energy_weighted_v2_n2_GeV\": " << json_num(ms_ew_v2) << ",\n";
+    out << "  \"dos_spatial_momentum_note\": \"spatial-momentum weight w(k) and unrestricted omega_E are extra assumptions beyond arXiv:2107.03530 Eq. (33)\",\n";
 
     // Hard 4D cutoff scan at L = 1/Gamma_H_PDG (Lambda = sqrt(M_Pl_red/L) = ehat_higgs)
     std::vector<double> ms_vals = {1e2, 1e3, 1e5, 1e7, 1e8, 1e9, 1e11, 1e14, 1e18};
@@ -831,7 +937,55 @@ void write_threshold_dos(const std::string& path) {
                 << "}";
         }
     }
-    out << "\n  ]\n";
+    out << "\n  ],\n";
+
+    // Single-particle-energy-weighted integral (n=2, epsilon = sqrt(k^2+M_S^2), unrestricted omega_E, UV cutoff epsilon <= M_Pl)
+    double mp_over_eh = M_PL_RED / ehat_higgs;
+    auto dos_energy_weighted_n2 = [&](double xv) {
+        if (xv >= mp_over_eh) return 0.0;
+        double umax = std::sqrt(mp_over_eh * mp_over_eh - xv * xv);
+        double total = 0.0;
+        if (xv < 1.0) {
+            double u_tr = std::min(std::sqrt(1.0 - xv * xv), umax);
+            total += gl_integrate([xv](double u) { return u * u / std::sqrt(u * u + xv * xv); }, 0.0, u_tr, 64, 16);
+            if (umax > u_tr) {
+                double s0 = std::log(u_tr), s1 = std::log(umax);
+                total += gl_integrate([xv](double s) {
+                    double u = std::exp(s);
+                    double e2 = u * u + xv * xv;
+                    return u * u * u * std::pow(e2, -3.5);
+                }, s0, s1, 128, 16);
+            }
+        } else {
+            double u_lo = std::min(1e-4 * xv, 0.5 * umax);
+            total += gl_integrate([xv](double u) {
+                double e2 = u * u + xv * xv;
+                return u * u * std::pow(e2, -3.5);
+            }, 0.0, u_lo, 32, 16);
+            if (umax > u_lo) {
+                double s0 = std::log(u_lo), s1 = std::log(umax);
+                total += gl_integrate([xv](double s) {
+                    double u = std::exp(s);
+                    double e2 = u * u + xv * xv;
+                    return u * u * u * std::pow(e2, -3.5);
+                }, s0, s1, 128, 16);
+            }
+        }
+        return total;
+    };
+    std::vector<double> x_ew = {1e-4, 0.1, 1.0, 10.0, 100.0, 1e4, 1e8};
+    out << "  \"dos_energy_weighted_n2\": [\n";
+    for (size_t i = 0; i < x_ew.size(); ++i) {
+        double xv = x_ew[i];
+        double j_ew = dos_energy_weighted_n2(xv);
+        double asymp_ew = (2.0 / 15.0) * std::pow(xv, -4.0);
+        out << "    {\"x_M_over_ehat\": " << json_num(xv)
+            << ", \"J_eps_num\": " << json_num(j_ew)
+            << ", \"asymp_heavy_2_over_15_x4\": " << json_num(asymp_ew)
+            << ", \"ratio_to_asymp\": " << json_num(j_ew / asymp_ew)
+            << "}" << (i + 1 < x_ew.size() ? "," : "") << "\n";
+    }
+    out << "  ]\n";
     out << "}\n";
 }
 
@@ -957,6 +1111,7 @@ void write_classicalizer(const std::string& path) {
     out << "  \"ein_peak_factor\": " << json_num(ein_peak) << ",\n";
     out << "  \"RV_times_Lambda_star\": " << json_num(RV_L) << ",\n";
 
+    out << "  \"chameleon_profiles_meta\": {\"source_sign\": \"reversed_E_lt_0_rhop_lt_0\", \"boundary_condition\": \"assumed_rho_inf_eq_v\"},\n";
     out << "  \"chameleon_profiles\": [\n";
     for (size_t i = 0; i < x_grid.size(); ++i) {
         double x = x_grid[i];
@@ -1019,6 +1174,59 @@ void write_classicalizer(const std::string& path) {
             << ", \"mcov_poly2\": " << json_num(mcov_poly)
             << ", \"mimp_poly2\": " << json_num(mimp_poly)
             << "}" << (i + 1 < x_grid.size() ? "," : "") << "\n";
+    }
+    out << "  ],\n";
+
+    // Regular core patch with the EXACT source sign of arXiv:2611.30764v1 Eqs. (2.5) and (3.27):
+    //   E > 0  =>  rho'(r) = +u(x) Lambda_*^2 > 0,  rho(x) = rho(0) + R_V Lambda_*^2 [c_0 - I(x)].
+    // Assumed core boundary condition: rho(0) = 0 (arXiv:2611.30764v1 pp. 21-22), which gives
+    // rho(inf) = c_0 R_V Lambda_*^2 >> v (NOT the EW vacuum BC rho(inf) = v).
+    auto J_from_zero = [&](double x0) {
+        // Cancel-free int_0^{x0} u(x) dx = c_0 - I(x0) = x0 * u0 + int_{u0}^inf (u+u^3)^{-1/2} du
+        double u0 = solve_cubic_u(x0);
+        double t0 = std::sqrt(u0);
+        if (u0 > 1.0) {
+            double s0 = 1.0 / t0;
+            return x0 * u0 + 2.0 * gl_integrate([](double s) { return 1.0 / std::sqrt(1.0 + s * s * s * s); }, 0.0, s0, 32, 16);
+        }
+        return x0 * u0 + c0_exact - 2.0 * gl_integrate([](double t) { return 1.0 / std::sqrt(1.0 + t * t * t * t); }, 0.0, t0, 32, 16);
+    };
+    std::vector<double> x_grid_pos = {1e-10, 1e-8, 1e-5, 1e-3, 0.01, 0.1, 0.5, 1.0, 5.0};
+    out << "  \"chameleon_profiles_correct_source_meta\": {\"source_sign\": \"exact_2611_E_gt_0_rhop_gt_0\", \"boundary_condition\": \"assumed_rho_0_eq_0_gives_rho_inf_gt_v\"},\n";
+    out << "  \"chameleon_profiles_correct_source\": [\n";
+    for (size_t i = 0; i < x_grid_pos.size(); ++i) {
+        double x = x_grid_pos[i];
+        double u = solve_cubic_u(x);
+        double rho_L = RV_L * J_from_zero(x);
+        double r_L = x * RV_L;
+        double Z_perp = 1.0 + u * u;
+        double LamB_over_L = std::sqrt(Z_perp);
+        double zeta = (rho_L * rho_L) / (2.0 * LA_over_L * LA_over_L);
+        double mimp_lin = 0.5 * rho_L * u / (LA_over_L * LA_over_L * LamB_over_L);
+        double p = 2.0;
+        double a_ein = p * ein_real(zeta);
+        double ap_ein = (zeta > 1e-12) ? (p * (-std::expm1(-zeta)) / zeta) : p;
+        double app_ein = (zeta > 1e-8) ? (p * ((1.0 + zeta) * std::exp(-zeta) - 1.0) / (zeta * zeta)) : (-p);
+        double mcov_ein = g0 * std::exp(-0.5 * a_ein) * rho_L / LamB_over_L;
+        double mimp_ein = 0.5 * ap_ein * rho_L * u / (LA_over_L * LA_over_L * LamB_over_L);
+        double quart4_ein = std::pow(g0 * std::exp(-0.5 * a_ein) * rho_L, 4.0) / 4.0;
+        double dudx = -2.0 / (x * x * x * (1.0 + 3.0 * u * u));
+        double rho_p = +u;
+        double rho_pp = dudx / RV_L;
+        double abar_p = ap_ein * rho_L * rho_p / (LA_over_L * LA_over_L);
+        double abar_pp = (app_ein * (rho_L * rho_p / (LA_over_L * LA_over_L)) * (rho_L * rho_p / (LA_over_L * LA_over_L))) +
+                         ap_ein * (rho_p * rho_p + rho_L * rho_pp) / (LA_over_L * LA_over_L);
+        double Veff_over_LB2 = (0.5 * abar_pp + 0.25 * abar_p * abar_p + abar_p / r_L) / Z_perp;
+        out << "    {\"x\": " << json_num(x)
+            << ", \"u\": " << json_num(u)
+            << ", \"rho_over_L\": " << json_num(rho_L)
+            << ", \"zeta\": " << json_num(zeta)
+            << ", \"mimp_lin\": " << json_num(mimp_lin)
+            << ", \"mcov_ein2\": " << json_num(mcov_ein)
+            << ", \"mimp_ein2\": " << json_num(mimp_ein)
+            << ", \"quart4_ein2\": " << json_num(quart4_ein)
+            << ", \"Veff_over_LB2_ein2\": " << json_num(Veff_over_LB2)
+            << "}" << (i + 1 < x_grid_pos.size() ? "," : "") << "\n";
     }
     out << "  ],\n";
 

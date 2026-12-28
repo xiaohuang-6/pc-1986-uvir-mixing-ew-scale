@@ -144,7 +144,7 @@ def compute_state():
     def mp_bulk_regime(n_val, MD_val, L_val, g_val=1):
         Lam_4 = (4 * mp.pi / (g_val * mp_rho_th(3))) ** mp.mpf("0.25") * mp.sqrt(M_PL_RED / L_val)
         if n_val == 0:
-            return "4D_IIb", Lam_4, mp.mpf(0), mp.mpf(0), mp.mpf(0)
+            return "4D_IIb", Lam_4, mp.mpf(0), mp.mpf(0), mp.mpf(0), mp.mpf(0)
         R_val = 1 / (2 * mp.pi * MD_val) * (M_PL_RED / MD_val) ** (mp.mpf(2) / n_val)
         kE_v = g_val * mp_rho_th(3 + n_val)
         om_v = mp_omega(n_val + 2)
@@ -153,10 +153,12 @@ def compute_state():
         L1_v = c1_v * MD_val * (MD_val * L_val) ** (-mp.mpf(2) / (n_val + 4))
         L2_v = c2_v * MD_val * (MD_val * L_val) ** (-mp.mpf(2) / (n_val + 4))
         if L_val < R_val:
-            return "I", L1_v, R_val, L_val / R_val, L2_v * R_val
+            return "I", L1_v, R_val, L_val / R_val, L2_v * R_val, Lam_4 * R_val
         if L2_v > 1 / R_val:
-            return "IIa", L2_v, R_val, L_val / R_val, L2_v * R_val
-        return "IIb", Lam_4, R_val, L_val / R_val, L2_v * R_val
+            return "IIa", L2_v, R_val, L_val / R_val, L2_v * R_val, Lam_4 * R_val
+        if Lam_4 <= 1 / R_val:
+            return "IIb", Lam_4, R_val, L_val / R_val, L2_v * R_val, Lam_4 * R_val
+        return "crossover_unresolved", None, R_val, L_val / R_val, L2_v * R_val, Lam_4 * R_val
 
     for row in add_json["extra_dim_table"]:
         n = row["n"]
@@ -187,18 +189,26 @@ def compute_state():
         Lam_brane_I = (mp.mpf(n + 2) / 2 * om_mp / mp_rho_th(3)) ** mp.mpf("0.25") * MD_ref * (
             MD_ref * L_pdg
         ) ** (mp.mpf(n - 2) / 4)
-        reg_1e9, Lam_act_1e9, R_1e9_chk, L_ov_R_1e9, _ = mp_bulk_regime(n, MD_ref, L_pdg, 1)
-        reg_1e9_sm, Lam_act_1e9_sm, _, _, _ = mp_bulk_regime(n, MD_ref, L_pdg, G_STAR_SM)
+        reg_1e9, Lam_act_1e9, R_1e9_chk, L_ov_R_1e9, _, L4R_1e9 = mp_bulk_regime(n, MD_ref, L_pdg, 1)
+        reg_1e9_sm, Lam_act_1e9_sm, _, _, _, L4R_1e9_sm = mp_bulk_regime(n, MD_ref, L_pdg, G_STAR_SM)
         assert row["regime_bulk_1e9"] == reg_1e9
         assert row["regime_bulk_gSM_1e9"] == reg_1e9_sm
         max_add_err = max(
             max_add_err,
             rel_err(row["Lambda_bulk_I_g1_1e9"], Lam_I),
             rel_err(row["Lambda_bulk_IIa_g1_1e9"], Lam_IIa),
-            rel_err(row["Lambda_bulk_actual_g1_1e9"], Lam_act_1e9),
-            rel_err(row["Lambda_bulk_actual_gSM_1e9"], Lam_act_1e9_sm),
             rel_err(row["Lambda_brane_I_g1_1e9"], Lam_brane_I),
+            rel_err(row["Lam_bulk_4d_times_R_g1_1e9"], L4R_1e9),
+            rel_err(row["Lam_bulk_4d_times_R_gSM_1e9"], L4R_1e9_sm),
         )
+        if Lam_act_1e9 is None:
+            assert row["Lambda_bulk_actual_g1_1e9"] is None
+        else:
+            max_add_err = max(max_add_err, rel_err(row["Lambda_bulk_actual_g1_1e9"], Lam_act_1e9))
+        if Lam_act_1e9_sm is None:
+            assert row["Lambda_bulk_actual_gSM_1e9"] is None
+        else:
+            max_add_err = max(max_add_err, rel_err(row["Lambda_bulk_actual_gSM_1e9"], Lam_act_1e9_sm))
         if n >= 1:
             R_1e9 = 1 / (2 * mp.pi * MD_ref) * (M_PL_RED / MD_ref) ** (mp.mpf(2) / n)
             max_add_err = max(max_add_err, rel_err(row["R_at_1e9_GeV_inv"], R_1e9), rel_err(row["L_over_R_1e9"], L_ov_R_1e9))
@@ -214,6 +224,53 @@ def compute_state():
                 bulk_gt_2TeV_all_n1_6 = False
             if n == 1:
                 n1_bulk_Rinv_GeV = 1 / R_1e9
+            if n == 6:
+                # Independent Python cross-check of the discrete T^6 KK thermal sum root at M_D=1e9, g*=SM & g*=1
+                m_max_chk = 1200
+                dp = [0] * (m_max_chk + 1)
+                dp[0] = 1
+                r_max_chk = int(math.isqrt(m_max_chk))
+                for _ in range(6):
+                    ndp = [0] * (m_max_chk + 1)
+                    for s_i, c_i in enumerate(dp):
+                        if c_i == 0:
+                            continue
+                        ndp[s_i] += c_i
+                        for j_i in range(1, r_max_chk + 1):
+                            s2 = s_i + j_i * j_i
+                            if s2 > m_max_chk:
+                                break
+                            ndp[s2] += 2 * c_i
+                    dp = ndp
+                rhs_kk = float(4 * mp.pi * M_PL_RED**2 / L_pdg**2)
+                for key_kk, g_kk in [("Lambda_bulk_disc_KK_gSM_1e9", float(G_STAR_SM)), ("Lambda_bulk_disc_KK_g1_1e9", 1.0)]:
+                    T_kk = float(row[key_kk])
+                    y_kk = T_kk * float(R_1e9)
+                    # Composite midpoint in u = t^2 (C^inf at t=0), 640 pts over [0, sqrt(50-a)]
+                    tot_kk = 0.0
+                    for m_i, c_i in enumerate(dp):
+                        if c_i == 0:
+                            continue
+                        a_i = math.sqrt(m_i) / y_kk
+                        if a_i > 50.0:
+                            break
+                        if m_i == 0:
+                            tot_kk += c_i * (math.pi**4 / 15.0)
+                        else:
+                            tm = math.sqrt(max(1.0, 50.0 - a_i))
+                            dt = tm / 400.0
+                            sub = 0.0
+                            for q_i in range(400):
+                                t_v = (q_i + 0.5) * dt
+                                u_v = t_v * t_v
+                                e_v = u_v + a_i
+                                if e_v > 700.0:
+                                    break
+                                den = math.exp(e_v) if e_v > 40.0 else math.expm1(e_v)
+                                sub += 2.0 * u_v * math.sqrt(u_v + 2.0 * a_i) * e_v * e_v / den
+                            tot_kk += c_i * sub * dt
+                    rho_kk = g_kk * (T_kk**4) / (2.0 * math.pi**2) * tot_kk
+                    max_add_err = max(max_add_err, abs(rho_kk - rhs_kk) / rhs_kk)
         # Check M_D_nat_I_g1, M_D_nat_IIa_g1, and their compactification admissibility
         target_Lam = 4 * mp.pi * M_H_OBS
         MD_nat_I = (target_Lam / cE_I * L_pdg ** (mp.mpf(2) / (n + 4))) ** (mp.mpf(n + 4) / (n + 2))
@@ -224,8 +281,8 @@ def compute_state():
             rel_err(row["M_D_nat_IIa_g1_GeV"], MD_nat_IIa),
         )
         if n >= 1:
-            r_i, _, R_i, L_ov_R_i, _ = mp_bulk_regime(n, MD_nat_I, L_pdg, 1)
-            r_2a, _, R_2a, L_ov_R_2a, _ = mp_bulk_regime(n, MD_nat_IIa, L_pdg, 1)
+            r_i, _, R_i, L_ov_R_i, _, _ = mp_bulk_regime(n, MD_nat_I, L_pdg, 1)
+            r_2a, _, R_2a, L_ov_R_2a, _, _ = mp_bulk_regime(n, MD_nat_IIa, L_pdg, 1)
             assert row["nat_I_g1_adm"]["admissible"] == (L_pdg < R_i)
             assert row["nat_IIa_g1_adm"]["admissible"] == (L_pdg >= R_2a and target_Lam > 1 / R_2a)
             assert row["nat_I_g1_adm"]["actual_regime"] == r_i
@@ -255,14 +312,14 @@ def compute_state():
                 ("fp_pdg_1e9_IIb", mH_fp_4d, "IIb"),
             ]:
                 L_st = 1 / (c_gam_pdg * m_val)
-                r_st, _, R_st, L_ov_R_st, L2aR_st = mp_bulk_regime(n, MD_ref, L_st, 1)
+                r_st, _, R_st, L_ov_R_st, _, _ = mp_bulk_regime(n, MD_ref, L_st, 1)
                 exp_adm = (L_st < R_st) if br == "I" else ((L_st >= R_st and 4 * mp.pi * m_val > 1 / R_st) if br == "IIa" else (r_st == "IIb"))
                 assert row[key]["admissible"] == exp_adm
                 assert row[key]["actual_regime"] == r_st
                 max_add_err = max(max_add_err, rel_err(row[key]["L_star_over_R"], L_ov_R_st))
                 if exp_adm:
                     lin_fp_1e9_adm_reg[n] = br
-            # Check bb_MPl branch admissibility (all n=1..6 must fall into IIb / 4D!)
+            # Check bb_MPl branch admissibility (all n=1..6 must fall into IIb / 4D with Lam_4d <= R^-1!)
             m_bb_I = (kap_mp * cE_I) ** (mp.mpf(n + 4) / (n + 2)) * c_gam_bb ** (mp.mpf(2) / (n + 2)) * M_PL_RED
             m_bb_IIa = (kap_mp * cE_IIa) ** (mp.mpf(n + 4) / (n + 2)) * c_gam_bb ** (mp.mpf(2) / (n + 2)) * M_PL_RED
             m_bb_4d = (kap_mp * cE_4d_mp) ** 2 * c_gam_bb * M_PL_RED
@@ -272,7 +329,7 @@ def compute_state():
                 ("fp_bb_MPl_IIb", m_bb_4d, "IIb"),
             ]:
                 L_st = 1 / (c_gam_bb * m_val)
-                r_st, _, R_st, _, _ = mp_bulk_regime(n, M_PL_RED, L_st, 1)
+                r_st, _, R_st, _, _, _ = mp_bulk_regime(n, M_PL_RED, L_st, 1)
                 exp_adm = (L_st < R_st) if br == "I" else ((L_st >= R_st and 4 * mp.pi * m_val > 1 / R_st) if br == "IIa" else (r_st == "IIb"))
                 assert row[key]["admissible"] == exp_adm
                 max_add_err = max(max_add_err, rel_err(row[key]["mH_star_GeV"], m_val))
@@ -289,7 +346,8 @@ def compute_state():
             g_ww = (G_F * mh**3 / (8 * mp.sqrt(2) * mp.pi)) * mp.sqrt(1 - xw) * (1 - xw + mp.mpf("0.75") * xw**2)
             g_zz = (G_F * mh**3 / (16 * mp.sqrt(2) * mp.pi)) * mp.sqrt(1 - xz) * (1 - xz + mp.mpf("0.75") * xz**2)
             gam = g_bb + g_ww + g_zz
-            _, lam_act_ww, _, _, _ = mp_bulk_regime(n, MD_ref, 1 / gam, 1)
+            _, lam_act_ww, _, _, _, _ = mp_bulk_regime(n, MD_ref, 1 / gam, 1)
+            assert lam_act_ww is not None
             F = kap_mp * lam_act_ww
             max_add_err = max(max_add_err, abs(F - mh) / mh)
 
@@ -361,11 +419,31 @@ def compute_state():
     # Cross-check scalar real-field DOS bounds directly against mpmath 80-dps
     delta_mH2_n2_mp = mp.mpf("0.75") / (8 * mp.pi**2) * ehat_higgs_mp**2
     M_S_decouple_v2_mp = (mp.mpf(2) / (24 * mp.pi**2)) * ehat_higgs_mp**3 / (V_EW**2)
+    # Single-particle-energy-weighted (Eq. 33 applied to epsilon = sqrt(k^2+M_S^2), unrestricted omega_E):
+    # Exact Beta identity: int_0^inf t^2/(1+t^2)^{(3n+1)/2} dt = (1/2) B(3/2, (3n-2)/2); at n=2 -> 2/15.
+    t_ew = sp.Symbol("t", positive=True)
+    ew_int_n2 = sp.integrate(t_ew**2 / (1 + t_ew**2) ** sp.Rational(7, 2), (t_ew, 0, sp.oo))
+    assert sp.simplify(ew_int_n2 - sp.Rational(2, 15)) == 0
+    M_S_ew_v2_mp = (ehat_higgs_mp**6 / (60 * mp.pi**2 * V_EW**2)) ** mp.mpf("0.25")
     max_dos_err = max(
         max_dos_err,
         rel_err(dos_json["delta_mH2_real_scalar_coeff_n2_GeV2"], delta_mH2_n2_mp),
         rel_err(dos_json["M_S_decouple_v2_n2_GeV"], M_S_decouple_v2_mp),
+        rel_err(dos_json["M_S_energy_weighted_v2_n2_GeV"], M_S_ew_v2_mp),
     )
+    # Cross-check dos_energy_weighted_n2 rows at x=10, 100, 1e4 against 80-dps mpmath
+    Mp_ov_eh_mp = M_PL_RED / ehat_higgs_mp
+    for row in dos_json["dos_energy_weighted_n2"]:
+        xv = mp.mpf(str(row["x_M_over_ehat"]))
+        asymp_ew_mp = mp.mpf(2) / 15 * xv ** (-4)
+        max_dos_err = max(max_dos_err, rel_err(row["asymp_heavy_2_over_15_x4"], asymp_ew_mp))
+        if xv in (10, 100, 10000):
+            umax = mp.sqrt(Mp_ov_eh_mp**2 - xv**2)
+            ulo = mp.mpf("1e-4") * xv
+            j_ew_mp = mp.quad(lambda u: u**2 * (u**2 + xv**2) ** mp.mpf("-3.5"), [0, ulo]) + mp.quad(
+                lambda s: mp.exp(3 * s) * (mp.exp(2 * s) + xv**2) ** mp.mpf("-3.5"), [mp.log(ulo), mp.log(umax)]
+            )
+            max_dos_err = max(max_dos_err, rel_err(row["J_eps_num"], j_ew_mp))
 
     # Verify hard-cutoff scan
     for row in dos_json["hard_cutoff_scan"]:
@@ -800,6 +878,39 @@ def compute_state():
             if mp.mpf(str(row["mimp_lin"])) > 1:
                 lin_fails_core = True
 
+    # Cross-check the CORRECT source sign patch (arXiv:2611.30764v1 Eqs. (2.5) & (3.27): E > 0, rho' = +u Lambda_*^2 > 0)
+    # under the assumed core BC rho(0) = 0 (which gives rho(inf) = c_0 R_V Lambda_*^2 >> v).
+    ein2_correct_src_suppressed_core = True
+    lin_correct_src_fails_core = False
+    for row in cl_json["chameleon_profiles_correct_source"]:
+        x = mp.mpf(str(row["x"]))
+        u = mp.findroot(lambda t: t**3 + t - 1 / x**2, (1 / x**2) ** mp.mpf("0.333") if x < 1 else 1 / x**2)
+        t0 = mp.sqrt(u)
+        if u > 1:
+            J_val = x * u + 2 * mp.quad(lambda s: 1 / mp.sqrt(1 + s**4), [0, 1 / t0])
+        else:
+            J_val = x * u + c0_beta_mp - 2 * mp.quad(lambda t: 1 / mp.sqrt(1 + t**4), [0, t0])
+        rho_L = RV_L * J_val
+        zeta = rho_L**2 / (2 * LA_L**2)
+        LB_L = mp.sqrt(1 + u**2)
+        a_ein = 2 * mp_ein(zeta)
+        ap_ein = 2 * (1 - mp.exp(-zeta)) / zeta
+        mcov_e = g0_mp * mp.exp(-a_ein / 2) * rho_L / LB_L
+        mimp_e = mp.mpf("0.5") * ap_ein * rho_L * u / (LA_L**2 * LB_L)
+        q4_e = (g0_mp * mp.exp(-a_ein / 2) * rho_L) ** 4 / 4
+        max_cl_err = max(
+            max_cl_err,
+            rel_err(row["rho_over_L"], rho_L),
+            rel_err(row["mcov_ein2"], mcov_e),
+            rel_err(row["mimp_ein2"], mimp_e),
+            rel_err(row["quart4_ein2"], q4_e),
+        )
+        if mp.mpf("1e-5") <= x <= mp.mpf("0.5"):
+            if not (mcov_e < 1 and mimp_e < 1 and q4_e < 1):
+                ein2_correct_src_suppressed_core = False
+            if mp.mpf(str(row["mimp_lin"])) > 1:
+                lin_correct_src_fails_core = True
+
     # Check zero-crossing residual in 80-dps
     for row in cl_json["zero_crossings"]:
         vr = mp.mpf(str(row["v_over_RV_Lam2"]))
@@ -1037,7 +1148,14 @@ def compute_state():
         "ein_peak_factor": float(ein_peak_mp),
         "ein_peak_iv_width": ein_peak_iv_width,
         "ein2_all_suppressed_core": ein2_all_suppressed_core,
+        "ein2_correct_src_suppressed_core": ein2_correct_src_suppressed_core,
+        "lin_correct_src_fails_core": lin_correct_src_fails_core,
         "lin_fails_core": lin_fails_core,
+        "n6_gSM_regime": add_json["extra_dim_table"][6]["regime_bulk_gSM_1e9"],
+        "n6_gSM_Lam4d_times_R": float(add_json["extra_dim_table"][6]["Lam_bulk_4d_times_R_gSM_1e9"]),
+        "n6_disc_KK_gSM_GeV": float(add_json["extra_dim_table"][6]["Lambda_bulk_disc_KK_gSM_1e9"]),
+        "n6_disc_KK_times_R_gSM": float(add_json["extra_dim_table"][6]["disc_KK_times_R_gSM_1e9"]),
+        "M_S_energy_weighted_v2_n2_GeV": float(M_S_ew_v2_mp),
         "max_zeta_exp_ode": max_zeta_exp_ode,
         "k_ode_all_MA_gt_Lam_der4": k_ode_all_MA_gt_Lam_der4,
         "k_ode_all_lam4A_gt_16pi2": k_ode_all_lam4A_gt_16pi2,
@@ -1073,8 +1191,17 @@ def validate_state(st):
     assert abs(st["ein_zeta_star"] - 1.2564312086) < 1e-8, "Ein peak zeta_* mismatch"
     assert abs(st["ein_peak_factor"] - 0.45125623) < 1e-7, "Ein peak factor mismatch"
     assert st["ein_peak_iv_width"] < 1e-65, "Ein peak interval width too wide"
-    assert st["ein2_all_suppressed_core"] is True, "Ein2 counterexample failed suppression"
+    assert st["ein2_all_suppressed_core"] is True, "Ein2 reversed-source counterexample failed suppression"
+    assert st["ein2_correct_src_suppressed_core"] is True, "Ein2 correct-source (rho'>0, rho(0)=0) patch failed suppression"
+    assert st["lin_correct_src_fails_core"] is True, "Linear a=zeta must fail on correct-source core patch"
     assert st["lin_fails_core"] is True, "Linear a=zeta must fail inside core"
+    # Rev-2 invariants: n=6 g*=SM crossover unresolved (4D is 16.49x m_{KK,1}), discrete T^6 KK root ~ 0.944 m_{KK,1},
+    # and energy-weighted massive singlet scales as 1/M_S^4 with M_S >= 1.283e10 GeV!
+    assert st["n6_gSM_regime"] == "crossover_unresolved", "n=6 g*=SM must be marked crossover_unresolved"
+    assert abs(st["n6_gSM_Lam4d_times_R"] - 16.48806) < 1e-3, "n=6 g*=SM Lam_4d / m_KK,1 mismatch"
+    assert st["n6_disc_KK_times_R_gSM"] < 2.0 and st["n6_disc_KK_times_R_gSM"] > 0.5, "n=6 discrete KK root out of range"
+    assert abs(st["M_S_energy_weighted_v2_n2_GeV"] - 1.283348e10) < 1e6, "Energy-weighted 1/M_S^4 bound mismatch"
+    assert st["add_json"]["extra_dim_table"][6]["Lambda_bulk_actual_gSM_1e9"] is None, "Invalid 4D value not withdrawn"
     assert abs(st["D_opt_c_1e_2"] - (1 + 0.2 / 1.01)) < 1e-12, "WGC constrained opt c=0.01 mismatch"
     assert abs(st["D_opt_c_1e_4"] - (1 + 0.02 / 1.0001)) < 1e-12, "WGC constrained opt c=1e-4 mismatch"
     # Direct JSON payload consistency checks
@@ -1113,7 +1240,7 @@ def validate_state(st):
 
 
 def run_tamper_tests(base_state):
-    """30 independent tamper mutations — every single one MUST raise AssertionError."""
+    """34 independent tamper mutations — every single one MUST raise AssertionError."""
     def mut_add_err(s): s["max_add_err"] = 1e-9
     def mut_dos_err(s): s["max_dos_err"] = 1e-7
     def mut_cl_err(s): s["max_cl_err"] = 1e-8
@@ -1144,6 +1271,10 @@ def run_tamper_tests(base_state):
     def mut_bb_mpl_n2(s): s["bb_MPl_adm_reg"][2] = "I"
     def mut_k_der4(s): s["k_ode_all_MA_gt_Lam_der4"] = False
     def mut_bl_ewgc(s): s["bl_ewgc_satisfied_at_gmax"] = False
+    def mut_n6_fake_iib(s): s["n6_gSM_regime"] = "IIb"
+    def mut_ein_csrc(s): s["ein2_correct_src_suppressed_core"] = False
+    def mut_dos_ew(s): s["M_S_energy_weighted_v2_n2_GeV"] = 1.374393e17
+    def mut_n6_disc(s): s["n6_disc_KK_times_R_gSM"] = 16.49
 
     mutators = [
         ("add_err_inflation", mut_add_err),
@@ -1176,6 +1307,10 @@ def run_tamper_tests(base_state):
         ("bb_MPl_n2_wrong_regime_I", mut_bb_mpl_n2),
         ("k_ode_MA_gt_Lam_der4_flip", mut_k_der4),
         ("bl_ewgc_direction_flip", mut_bl_ewgc),
+        ("n6_gSM_fake_IIb_above_mKK", mut_n6_fake_iib),
+        ("ein2_correct_src_flip", mut_ein_csrc),
+        ("dos_energy_weighted_wrong_power", mut_dos_ew),
+        ("n6_disc_kk_above_4d", mut_n6_disc),
     ]
     rejected = 0
     for name, fn in mutators:
@@ -1219,6 +1354,8 @@ def main():
         "thm1_n2_gamma_ww": f"{rows_add[2]['gamma_ww_asymp']:.1f}",
         "thm1_n6_Lam_bulk_IIa_1e9": f"{rows_add[6]['Lambda_bulk_IIa_g1_1e9']:.6e}",
         "thm1_n6_MD_nat_I_GeV": f"{rows_add[6]['M_D_nat_I_g1_GeV']:.6e}",
+        "thm1_n6_gSM_regime": rows_add[6]["regime_bulk_gSM_1e9"],
+        "thm1_n6_disc_KK_gSM_GeV": f"{st['n6_disc_KK_gSM_GeV']:.6e}",
         "thm1_n4_MD_nat_IIa_TeV": f"{rows_add[4]['M_D_nat_IIa_g1_GeV'] / 1000.0:.2f}",
         "thm1_n5_MD_nat_IIa_TeV": f"{rows_add[5]['M_D_nat_IIa_g1_GeV'] / 1000.0:.2f}",
         "thm1_n6_MD_nat_IIa_TeV": f"{rows_add[6]['M_D_nat_IIa_g1_GeV'] / 1000.0:.2f}",
@@ -1227,12 +1364,14 @@ def main():
         "thm1_max_rel_err": f"{st['max_add_err']:.3e}",
         "thm2_ehat_higgs_n2_GeV": f"{st['ehat_higgs_n2_GeV']:.6e}",
         "thm2_M_S_decouple_v2_n2_GeV": f"{st['dos_json']['M_S_decouple_v2_n2_GeV']:.6e}",
+        "thm2_M_S_energy_weighted_v2_n2_GeV": f"{st['M_S_energy_weighted_v2_n2_GeV']:.6e}",
         "thm2_max_rel_err": f"{st['max_dos_err']:.3e}",
         "thm2_n2_J0": "3/4",
         "thm2_veltman_mt": f"{st['veltman_mt']:.6f}",
         "thm3_c0_20d": st["c0_exact"],
         "thm3_c0_iv_width": f"{st['c0_iv_width']:.3e}",
         "thm3_ein2_suppressed_core": str(st["ein2_all_suppressed_core"]).lower(),
+        "thm3_ein2_correct_src_suppressed_core": str(st["ein2_correct_src_suppressed_core"]).lower(),
         "thm3_ein_peak_factor": f"{st['ein_peak_factor']:.8f}",
         "thm3_ein_zeta_star": f"{st['ein_zeta_star']:.10f}",
         "thm3_eq_3_39_exp_ratio": str(st["eq339_exp_ratio"]),
@@ -1253,7 +1392,7 @@ def main():
     }
 
     lines = [
-        "PC-1986 VERIFICATION REPORT (partial result, rev-1)",
+        "PC-1986 VERIFICATION REPORT (partial result, rev-2)",
         "Engine: SymPy + mpmath.iv (80 dps) + independent C++17 JSON cross-check",
         f"Theorem 1 (ADD-CKN & Higgs-width FP): max_rel_err={st['max_add_err']:.3e}, "
         f"brane_dichotomy={st['brane_dichotomy_holds']}, bulk_gt_2TeV_n1_6={st['bulk_gt_2TeV_all_n1_6']}",
@@ -1266,17 +1405,18 @@ def main():
         f"  n=4,5,6 Regime IIa admissible M_D_nat: {rows_add[4]['M_D_nat_IIa_g1_GeV']/1000:.2f}, "
         f"{rows_add[5]['M_D_nat_IIa_g1_GeV']/1000:.2f}, {rows_add[6]['M_D_nat_IIa_g1_GeV']/1000:.2f} TeV "
         f"(linear FP 1e9: n=1-2 I, n=3-6 IIa; bb M_Pl FP: n=1-6 IIb/4D)",
-        f"  n=6 (M_D=1e9 GeV): Lambda_bulk_IIa={rows_add[6]['Lambda_bulk_IIa_g1_1e9']:.6e} GeV, "
-        f"M_D_nat_I(formal)={rows_add[6]['M_D_nat_I_g1_GeV']:.6e} GeV",
+        f"  n=6 (M_D=1e9 GeV): Lambda_bulk_IIa(g1)={rows_add[6]['Lambda_bulk_IIa_g1_1e9']:.6e} GeV, "
+        f"gSM_regime={rows_add[6]['regime_bulk_gSM_1e9']} (Lam4d/mKK1={st['n6_gSM_Lam4d_times_R']:.2f}), "
+        f"disc_T6_KK(gSM)={st['n6_disc_KK_gSM_GeV']:.6e} GeV ({st['n6_disc_KK_times_R_gSM']:.4f} mKK1)",
         f"Theorem 2 (Heavy threshold & depleted DOS): max_rel_err={st['max_dos_err']:.3e}, "
-        f"ehat_Higgs={st['ehat_higgs_n2_GeV']:.6e} GeV, M_S_decouple_v2={st['dos_json']['M_S_decouple_v2_n2_GeV']:.6e} GeV, "
-        f"Veltman(m_t)={st['veltman_mt']:.6f}",
+        f"ehat_Higgs={st['ehat_higgs_n2_GeV']:.6e} GeV, M_S_k_weight={st['dos_json']['M_S_decouple_v2_n2_GeV']:.6e} GeV, "
+        f"M_S_eps_weight(1/M^4)={st['M_S_energy_weighted_v2_n2_GeV']:.6e} GeV, Veltman(m_t)={st['veltman_mt']:.6f}",
         f"Theorem 3 (Classicalizer audit, Ein counterexample & K(zeta,X)): max_rel_err={st['max_cl_err']:.3e}",
         f"  c_0={st['c0_exact']} (mpmath.iv width={st['c0_iv_width']:.3e}), x0(v/(R_V L^2)=1e-3)={st['cl_json']['zero_crossings'][3]['x0']:.8f}",
         f"  2611.30764v1 Eq.(B.10) c4 ratio printed/exact={st['b10_ratio']}, Eq.(3.39) exp ratio printed/exact={st['eq339_exp_ratio']}, "
         f"Eq.(B.11)-(B.12) terms={st['b11_term_count']}/23 exact",
-        f"  Ein2 (3 tested ratios, pos-rbar branch): zeta_*={st['ein_zeta_star']:.10f}, peak={st['ein_peak_factor']:.8f}, "
-        f"suppressed={st['ein2_all_suppressed_core']}, linear_fails={st['lin_fails_core']}",
+        f"  Ein2 (3 ratios): zeta_*={st['ein_zeta_star']:.10f}, peak={st['ein_peak_factor']:.8f}, "
+        f"rev_src_suppr={st['ein2_all_suppressed_core']}, exact_src_rho0_suppr={st['ein2_correct_src_suppressed_core']}, lin_fails={st['lin_fails_core']}",
         f"  K(zeta,X)=X-f(zeta)X^2 ODEs (norm ops, benchmark): all_MA_gt_Lam_der4={st['k_ode_all_MA_gt_Lam_der4']}, "
         f"all_lam4A_gt_16pi2={st['k_ode_all_lam4A_gt_16pi2']}, max_zeta_exp={st['max_zeta_exp_ode']:.3f}",
         f"Theorem 4 (WGC & Barbieri-Giudice): max_rel_err={st['max_wgc_err']:.3e}, "

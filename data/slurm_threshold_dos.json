@@ -2,6 +2,8 @@
   "ehat_higgs_n2_GeV": 99558667.154236123,
   "delta_mH2_real_scalar_coeff_n2_GeV2": 94152027933934.453,
   "M_S_decouple_v2_n2_GeV": 1.3743925995660648e+17,
+  "M_S_energy_weighted_v2_n2_GeV": 12833482014.657871,
+  "dos_spatial_momentum_note": "spatial-momentum weight w(k) and unrestricted omega_E are extra assumptions beyond arXiv:2107.03530 Eq. (33)",
   "hard_cutoff_scan": [
     {"M_S_GeV": 100, "dmH2_over_kS_fixed_LH": 31384009310436.883, "dmH2_over_kS_heavy_asymp": 1.5553802354767042e+25, "Lambda_self_GeV": 15605650244.259029, "dmH2_over_kS_self_diamond": 7.7110587988480192e+17},
     {"M_S_GeV": 1000, "dmH2_over_kS_fixed_LH": 31384009238433.043, "dmH2_over_kS_heavy_asymp": 1.5553802354767042e+23, "Lambda_self_GeV": 49349399139.821541, "dmH2_over_kS_self_diamond": 7.7110587988479181e+18},
@@ -49,5 +51,14 @@
     {"n": 3, "x_M_over_ehat": 10, "J_num": 0.049777332784826135, "J_exact_n2": null, "rel_err_n2": null, "asymp_light": 0.6428571428571429, "asymp_heavy": 0.050000000000000003},
     {"n": 3, "x_M_over_ehat": 100, "J_num": 0.004999775024092162, "J_exact_n2": null, "rel_err_n2": null, "asymp_light": 0.6428571428571429, "asymp_heavy": 0.0050000000000000001},
     {"n": 3, "x_M_over_ehat": 10000, "J_num": 4.9999999774999971e-05, "J_exact_n2": null, "rel_err_n2": null, "asymp_light": 0.6428571428571429, "asymp_heavy": 5.0000000000000002e-05}
+  ],
+  "dos_energy_weighted_n2": [
+    {"x_M_over_ehat": 0.0001, "J_eps_num": 0.74999994625865074, "asymp_heavy_2_over_15_x4": 1333333333333333, "ratio_to_asymp": 5.6249995969398821e-16},
+    {"x_M_over_ehat": 0.10000000000000001, "J_eps_num": 0.73169270220659444, "asymp_heavy_2_over_15_x4": 1333.333333333333, "ratio_to_asymp": 0.00054876952665494595},
+    {"x_M_over_ehat": 1, "J_eps_num": 0.133333333333333, "asymp_heavy_2_over_15_x4": 0.13333333333333333, "ratio_to_asymp": 0.99999999999999745},
+    {"x_M_over_ehat": 10, "J_eps_num": 1.3333333333333306e-05, "asymp_heavy_2_over_15_x4": 1.3333333333333333e-05, "ratio_to_asymp": 0.999999999999998},
+    {"x_M_over_ehat": 100, "J_eps_num": 1.33333333333333e-09, "asymp_heavy_2_over_15_x4": 1.3333333333333333e-09, "ratio_to_asymp": 0.99999999999999756},
+    {"x_M_over_ehat": 10000, "J_eps_num": 1.3333333333333307e-17, "asymp_heavy_2_over_15_x4": 1.3333333333333333e-17, "ratio_to_asymp": 0.999999999999998},
+    {"x_M_over_ehat": 100000000, "J_eps_num": 1.3333333326350994e-33, "asymp_heavy_2_over_15_x4": 1.3333333333333334e-33, "ratio_to_asymp": 0.99999999947632456}
   ]
 }
